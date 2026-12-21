@@ -4,12 +4,15 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"hash/crc64"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"os"
 	"os/exec"
+	"path"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -21,6 +24,7 @@ import (
 // Exercise the actual WebDAV client, HTTP listener, token cache and SMH
 // adapter together. Only the three remote hosts are simulated.
 func TestRclone(t *testing.T) {
+	setClientHome(t, t.TempDir())
 	binary, err := exec.LookPath("rclone")
 	if err != nil {
 		t.Skip("rclone is not on PATH")
@@ -64,6 +68,7 @@ func TestRclone(t *testing.T) {
 }
 
 func TestDAVUpstreamStatus(t *testing.T) {
+	setClientHome(t, t.TempDir())
 	cloud := &testCloud{t: t, files: map[string][]byte{"a": []byte("hello")}, redirectWrites: true}
 	srv := httptest.NewServer(protect("", webDAV("https://authd.test", cloud)))
 	defer srv.Close()
@@ -98,15 +103,20 @@ func TestDAVUpstreamStatus(t *testing.T) {
 
 type testCloud struct {
 	redirectWrites        bool
+	missingCRC            string
 	mu                    sync.Mutex
 	t                     *testing.T
 	files                 map[string][]byte
-	upload                []byte
-	name                  string
+	uploads               map[string][]byte
+	downloads             int
+	root                  string
 	issued, copies, moves int
 }
 
 func (c *testCloud) RoundTrip(r *http.Request) (*http.Response, error) {
+	if local(r.URL.Host) && r.URL.Path == "/v1/bisync-lock" {
+		return http.DefaultTransport.RoundTrip(r)
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	w := httptest.NewRecorder()
@@ -119,25 +129,29 @@ func (c *testCloud) RoundTrip(r *http.Request) (*http.Response, error) {
 func (c *testCloud) handle(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	enc := json.NewEncoder(w)
-	switch r.URL.Host {
-	case "authd.test":
+	switch {
+	case r.URL.Host == "authd.test" || local(r.URL.Host):
 		if r.URL.RequestURI() != "/v1/space-token" {
 			c.t.Error("file traffic reached authd")
 		}
 		c.issued++
 		enc.Encode(space.Token{LibraryID: "lib", SpaceID: "space", AccessToken: "short", ExpiresAt: time.Now().Add(time.Hour)})
 		return
-	case "objects.test":
+	case r.URL.Host == "objects.test":
 		if r.Referer() != "" || q.Has("access_token") {
 			c.t.Error("token leaked to storage")
 		}
 		if r.Method == "PUT" {
-			c.upload, _ = io.ReadAll(r.Body)
+			if c.uploads == nil {
+				c.uploads = make(map[string][]byte)
+			}
+			c.uploads[strings.TrimPrefix(r.URL.Path, "/")], _ = io.ReadAll(r.Body)
 		} else {
+			c.downloads++
 			http.ServeContent(w, r, "", time.Time{}, bytes.NewReader(c.files[q.Get("file")]))
 		}
 		return
-	case "pan.sjtu.edu.cn":
+	case r.URL.Host == "pan.sjtu.edu.cn":
 		if q.Get("access_token") != "short" {
 			c.t.Error("missing space token")
 		}
@@ -156,12 +170,17 @@ func (c *testCloud) handle(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	meta := func(name string) map[string]any {
-		return map[string]any{"name": name, "type": "file", "size": len(c.files[name]), "modificationTime": "2026-01-03T00:00:00Z"}
+		m := map[string]any{"name": path.Base(name), "type": "file", "size": len(c.files[name]), "modificationTime": "2026-01-03T00:00:00Z"}
+		if name != c.missingCRC {
+			crc := crc64.Checksum(c.files[name], crc64.MakeTable(crc64.ECMA))
+			m["crc64"] = strconv.FormatUint(crc, 10)
+		}
+		return m
 	}
 	switch r.Method + " " + endpoint {
 	case "GET /api/v1/directory":
 		if q.Has("info") {
-			if p == "" {
+			if p == "" || p == c.root {
 				fmt.Fprint(w, `{"type":"dir"}`)
 			} else if _, ok := c.files[p]; ok {
 				enc.Encode(meta(p))
@@ -175,6 +194,11 @@ func (c *testCloud) handle(w http.ResponseWriter, r *http.Request) {
 			items = append(items, meta(name))
 		}
 		enc.Encode(map[string]any{"totalNum": len(items), "contents": items})
+	case "PUT /api/v1/directory":
+		if p != c.root {
+			c.t.Errorf("unexpected directory %q", p)
+		}
+		w.WriteHeader(http.StatusConflict)
 	case "PUT /api/v1/file":
 		var op struct{ From, CopyFrom string }
 		json.NewDecoder(r.Body).Decode(&op)
@@ -187,15 +211,15 @@ func (c *testCloud) handle(w http.ResponseWriter, r *http.Request) {
 			delete(c.files, op.From)
 			c.moves++
 		default:
-			c.name = p
-			fmt.Fprint(w, `{"confirmKey":"confirm","domain":"objects.test","path":"/signed","headers":{"content-type":"application/octet-stream"}}`)
+			enc.Encode(map[string]any{"confirmKey": p, "domain": "objects.test", "path": "/" + p})
 		}
 	case "POST /api/v1/file":
-		if !q.Has("confirm") || p != "confirm" {
+		if _, ok := c.uploads[p]; !q.Has("confirm") || !ok {
 			c.t.Error("missing upload confirmation")
 		}
-		c.files[c.name] = c.upload
-		enc.Encode(map[string]any{"path": []string{c.name}})
+		c.files[p] = c.uploads[p]
+		delete(c.uploads, p)
+		enc.Encode(map[string]any{"path": []string{p}})
 	case "GET /api/v1/file":
 		w.Header().Set("Location", "https://objects.test/?file="+url.QueryEscape(p))
 		w.WriteHeader(http.StatusFound)

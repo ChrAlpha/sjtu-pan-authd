@@ -25,6 +25,7 @@ type Entry struct {
 	Dir      bool
 	Size     int64
 	Modified time.Time
+	MD5      string // lowercase hex of a file's content when known
 }
 
 // Drive operates on absolute, decoded slash paths in a single personal space.

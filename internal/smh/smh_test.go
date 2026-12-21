@@ -42,7 +42,7 @@ type fake struct {
 
 func newFake(t *testing.T) (*fake, *Client) {
 	f := &fake{t: t, mux: http.NewServeMux(), routes: map[string]map[string]http.HandlerFunc{}, tokens: []string{"tok-1"}, valid: "tok-1"}
-	c := New(&http.Client{Transport: f}, f.source)
+	c := New(&http.Client{Transport: f}, f.source, "")
 	return f, c
 }
 
@@ -518,6 +518,7 @@ func TestUploadSimple(t *testing.T) {
 
 func TestUploadMultipart(t *testing.T) {
 	f, c, s, confirms := uploadFake(t)
+	c.cache = md5Cache(t.TempDir())
 	size := int64(simpleLimit + 3*minPartSize + 17)
 	parts := int((size + minPartSize - 1) / minPartSize)
 	content := make([]byte, size)
@@ -573,6 +574,9 @@ func TestUploadMultipart(t *testing.T) {
 	}
 	if len(*confirms) != 1 || (*confirms)[0]["crc64"] != crc(content) {
 		t.Errorf("confirms %v", *confirms)
+	}
+	if got := c.cache.get(size, crc64.Checksum(content, crcTable)); got != md5hex(content) {
+		t.Errorf("multipart MD5 = %q, want digest of the whole upload", got)
 	}
 }
 

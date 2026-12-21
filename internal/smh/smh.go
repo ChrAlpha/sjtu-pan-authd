@@ -47,12 +47,15 @@ var crcTable = crc64.MakeTable(crc64.ECMA)
 type Client struct {
 	http   *http.Client
 	source space.Source
+	cache  md5Cache
 }
 
 var _ space.Drive = (*Client)(nil)
 
-func New(client *http.Client, source space.Source) *Client {
-	return &Client{http: client, source: source}
+// New returns a Client that keeps the MD5 of completely transferred content
+// in cacheDir to report it on entries. An empty cacheDir disables MD5s.
+func New(client *http.Client, source space.Source, cacheDir string) *Client {
+	return &Client{http: client, source: source, cache: md5Cache(cacheDir)}
 }
 
 func (c *Client) Stat(ctx context.Context, p string) (space.Entry, error) {
@@ -64,7 +67,7 @@ func (c *Client) Stat(ctx context.Context, p string) (space.Entry, error) {
 	if err := c.do(ctx, request{method: http.MethodGet, kind: "directory", path: rel, action: "info"}, &it); err != nil {
 		return space.Entry{}, err
 	}
-	e, err := it.entry()
+	e, err := it.entry(c.cache)
 	if err != nil {
 		return space.Entry{}, err
 	}
@@ -97,7 +100,7 @@ func (c *Client) List(ctx context.Context, p string) ([]space.Entry, error) {
 			return nil, err
 		}
 		for _, it := range res.Contents {
-			e, err := it.entry()
+			e, err := it.entry(c.cache)
 			if err != nil {
 				return nil, err
 			}
@@ -113,7 +116,8 @@ func (c *Client) List(ctx context.Context, p string) ([]space.Entry, error) {
 }
 
 // Download returns the object response, including a bodyless 416 for an
-// unsatisfiable range. The caller must close the response body.
+// unsatisfiable range. The caller must close the response body. Reading a
+// whole file to its end records its MD5.
 func (c *Client) Download(ctx context.Context, p, byteRange string) (*http.Response, error) {
 	rel, err := relPath(p)
 	if err != nil {
@@ -123,12 +127,16 @@ func (c *Client) Download(ctx context.Context, p, byteRange string) (*http.Respo
 	if byteRange != "" {
 		r.header = http.Header{"Range": {byteRange}}
 	}
-	return c.call(ctx, r)
+	resp, err := c.call(ctx, r)
+	if err == nil && c.cache != "" && byteRange == "" && resp.StatusCode == http.StatusOK {
+		resp.Body = &recorder{ReadCloser: resp.Body, d: newDigest(), want: resp.ContentLength, cache: c.cache}
+	}
+	return resp, err
 }
 
 // Upload stores exactly size bytes from body at p, replacing an existing
 // file. The file only appears once every byte reached object storage and SMH
-// confirmed the upload against its CRC-64.
+// confirmed the upload against its CRC-64, whereupon its MD5 is recorded.
 func (c *Client) Upload(ctx context.Context, p string, body io.Reader, size int64) error {
 	rel, err := relPath(p)
 	if err != nil {
@@ -137,8 +145,8 @@ func (c *Client) Upload(ctx context.Context, p string, body io.Reader, size int6
 	if size < 0 {
 		return &fs.PathError{Op: "upload", Path: p, Err: fs.ErrInvalid}
 	}
-	crc := crc64.New(crcTable)
-	body = io.TeeReader(body, crc)
+	d := newDigest()
+	body = io.TeeReader(body, d)
 	var key string
 	if size <= simpleLimit {
 		key, err = c.uploadSimple(ctx, rel, body, size)
@@ -157,7 +165,7 @@ func (c *Client) Upload(ctx context.Context, p string, body io.Reader, size int6
 		path:   url.PathEscape(key),
 		action: "confirm",
 		query:  url.Values{"conflict_resolution_strategy": {"overwrite"}},
-		body:   map[string]string{"crc64": strconv.FormatUint(crc.Sum64(), 10)},
+		body:   map[string]string{"crc64": strconv.FormatUint(d.crc.Sum64(), 10)},
 	}, &res)
 	if err != nil {
 		return err
@@ -165,6 +173,7 @@ func (c *Client) Upload(ctx context.Context, p string, body io.Reader, size int6
 	if len(res.Path) == 0 || string(res.Path) == "null" {
 		return fmt.Errorf("smh: upload of %s was not confirmed", p)
 	}
+	d.record(c.cache)
 	return nil
 }
 
@@ -376,9 +385,12 @@ type item struct {
 	Type             string      `json:"type"`
 	Size             json.Number `json:"size"`
 	ModificationTime time.Time   `json:"modificationTime"`
+	// CRC64 is a decimal string or number when present. Anything else only
+	// leaves the MD5 unknown.
+	CRC64 json.RawMessage `json:"crc64"`
 }
 
-func (it item) entry() (space.Entry, error) {
+func (it item) entry(cache md5Cache) (space.Entry, error) {
 	e := space.Entry{Name: it.Name, Dir: it.Type == "dir", Modified: it.ModificationTime}
 	if it.Size != "" {
 		size, err := it.Size.Int64()
@@ -386,6 +398,9 @@ func (it item) entry() (space.Entry, error) {
 			return space.Entry{}, fmt.Errorf("smh: size of %q: %w", it.Name, err)
 		}
 		e.Size = size
+		if crc, err := strconv.ParseUint(strings.Trim(string(it.CRC64), `"`), 10, 64); err == nil && !e.Dir {
+			e.MD5 = cache.get(size, crc)
+		}
 	}
 	return e, nil
 }

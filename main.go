@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"log"
@@ -96,8 +97,21 @@ func run(args []string) error {
 
 func webDAV(base string, transport http.RoundTripper) http.Handler {
 	source := space.Remote(base, transport)
-	if _, err := source(context.Background(), ""); err != nil {
+	tok, err := source(context.Background(), "")
+	if err != nil {
 		log.Printf("%v (will retry on access)", err)
+	}
+	return davHandler(transport, source, tok)
+}
+
+func spaceKey(tok space.Token) string {
+	return fmt.Sprintf("%x", sha256.Sum256([]byte(tok.LibraryID+"\x00"+tok.SpaceID)))
+}
+
+func davHandler(transport http.RoundTripper, source space.Source, tok space.Token) http.Handler {
+	var cacheDir string
+	if dir, err := os.UserCacheDir(); err == nil && tok.SpaceID != "" {
+		cacheDir = filepath.Join(dir, "sjtu-pan-authd", "md5", spaceKey(tok))
 	}
 	client := &http.Client{
 		Transport: transport,
@@ -111,7 +125,7 @@ func webDAV(base string, transport http.RoundTripper) http.Handler {
 			return nil
 		},
 	}
-	return dav.New(smh.New(client, source))
+	return dav.New(smh.New(client, source, cacheDir))
 }
 
 func serve(addr string, h http.Handler) error {

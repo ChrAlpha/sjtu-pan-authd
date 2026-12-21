@@ -3,6 +3,7 @@ package dav
 import (
 	"bufio"
 	"context"
+	"encoding/xml"
 	"errors"
 	"fmt"
 	"io"
@@ -27,6 +28,7 @@ type fakeDrive struct {
 	mu      sync.Mutex
 	files   map[string][]byte
 	dirs    map[string]bool
+	md5s    map[string]string
 	err     error // returned by every call when set
 	broken  bool  // Download bodies fail after the first bytes
 	uploads []upload
@@ -56,7 +58,7 @@ func (d *fakeDrive) stat(p string) (space.Entry, error) {
 		return space.Entry{Name: path.Base(p), Dir: true, Modified: modTime}, nil
 	}
 	if b, ok := d.files[p]; ok {
-		return space.Entry{Name: path.Base(p), Size: int64(len(b)), Modified: modTime}, nil
+		return space.Entry{Name: path.Base(p), Size: int64(len(b)), Modified: modTime, MD5: d.md5s[p]}, nil
 	}
 	return space.Entry{}, fs.ErrNotExist
 }
@@ -266,7 +268,7 @@ func TestPropfind(t *testing.T) {
 	resp, body := do(t, srv, "PROPFIND", "/docs", nil, "Depth", "1")
 	wantStatus(t, resp, http.StatusMultiStatus)
 	for _, want := range []string{
-		`<D:multistatus xmlns:D="DAV:">`,
+		`<D:multistatus xmlns:D="DAV:" xmlns:oc="http://owncloud.org/ns">`,
 		"<D:href>/docs/</D:href>",
 		"<D:href>/docs/a%20b%23c/</D:href><D:propstat><D:prop><D:resourcetype><D:collection></D:collection></D:resourcetype>" + lastMod + "</D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat>",
 		"<D:href>/docs/%E6%8A%A5%E5%91%8A%2050%25&amp;.txt</D:href><D:propstat><D:prop><D:resourcetype></D:resourcetype><D:getcontentlength>5</D:getcontentlength>" + lastMod,
@@ -308,6 +310,61 @@ func TestPropfind(t *testing.T) {
 
 	resp, _ = do(t, srv, "PROPFIND", "/missing", nil, "Depth", "0")
 	wantStatus(t, resp, http.StatusNotFound)
+}
+
+func TestPropfindChecksums(t *testing.T) {
+	d := newFakeDrive()
+	d.dirs["/docs"] = true
+	d.files["/docs/known.txt"] = []byte("hello")
+	d.files["/docs/unknown.txt"] = []byte("world")
+	sum := "5d41402abc4b2a76b9719d911017c592"
+	d.md5s = map[string]string{"/docs/known.txt": sum}
+	srv := serve(t, d)
+	checksum := "<D:getcontentlength>5</D:getcontentlength><D:getlastmodified>Tue, 01 Dec 2026 00:30:00 GMT</D:getlastmodified><oc:checksums><oc:checksum>MD5:" + sum + "</oc:checksum></oc:checksums></D:prop>"
+
+	resp, body := do(t, srv, "PROPFIND", "/docs", nil, "Depth", "1")
+	wantStatus(t, resp, http.StatusMultiStatus)
+	if strings.Count(body, "<oc:checksums>") != 1 || !strings.Contains(body, "<D:href>/docs/known.txt</D:href><D:propstat><D:prop><D:resourcetype></D:resourcetype>"+checksum) {
+		t.Errorf("Depth 1 checksums:\n%s", body)
+	}
+	resp, body = do(t, srv, "PROPFIND", "/docs/known.txt", nil, "Depth", "0")
+	wantStatus(t, resp, http.StatusMultiStatus)
+	if !strings.Contains(body, checksum) {
+		t.Errorf("Depth 0 checksum:\n%s", body)
+	}
+	resp, body = do(t, srv, "PROPFIND", "/docs/unknown.txt", nil, "Depth", "0")
+	wantStatus(t, resp, http.StatusMultiStatus)
+	if strings.Contains(body, "checksum") {
+		t.Errorf("unknown MD5 published:\n%s", body)
+	}
+
+	// Decode as a namespace-aware client does, such as rclone's owncloud
+	// vendor, which reads prop>checksums>checksum.
+	_, body = do(t, srv, "PROPFIND", "/docs", nil, "Depth", "1")
+	var ms struct {
+		Responses []struct {
+			Href      string `xml:"DAV: href"`
+			Checksums []struct {
+				XMLName xml.Name
+				Value   string `xml:",chardata"`
+			} `xml:"propstat>prop>checksums>checksum"`
+		} `xml:"DAV: response"`
+	}
+	if err := xml.Unmarshal([]byte(body), &ms); err != nil {
+		t.Fatal(err)
+	}
+	got := map[string]string{}
+	for _, r := range ms.Responses {
+		for _, c := range r.Checksums {
+			if c.XMLName.Space != "http://owncloud.org/ns" {
+				t.Errorf("%s: checksum namespace %q", r.Href, c.XMLName.Space)
+			}
+			got[r.Href] += c.Value
+		}
+	}
+	if len(ms.Responses) != 3 || len(got) != 1 || got["/docs/known.txt"] != "MD5:"+sum {
+		t.Errorf("decoded %d responses, checksums %v", len(ms.Responses), got)
+	}
 }
 
 func TestGetAndHead(t *testing.T) {

@@ -86,7 +86,7 @@ func (h handler) propfind(w http.ResponseWriter, r *http.Request, p string) int 
 	if err != nil {
 		return driveStatus(err)
 	}
-	ms := multistatus{NS: "DAV:", Responses: []response{newResponse(p, self)}}
+	ms := multistatus{NS: "DAV:", OC: "http://owncloud.org/ns", Responses: []response{newResponse(p, self)}}
 	if self.Dir && depth == "1" {
 		entries, err := h.drive.List(r.Context(), p)
 		if err != nil {
@@ -235,6 +235,7 @@ func (h handler) transfer(r *http.Request, src string) int {
 type multistatus struct {
 	XMLName   xml.Name   `xml:"D:multistatus"`
 	NS        string     `xml:"xmlns:D,attr"`
+	OC        string     `xml:"xmlns:oc,attr"`
 	Responses []response `xml:"D:response"`
 }
 
@@ -248,6 +249,12 @@ type prop struct {
 	ResourceType  resourceType `xml:"D:resourcetype"`
 	ContentLength *int64       `xml:"D:getcontentlength,omitempty"`
 	LastModified  string       `xml:"D:getlastmodified,omitempty"`
+	// Checksums is the ownCloud property that rclone's owncloud vendor reads.
+	Checksums *checksums `xml:"oc:checksums,omitempty"`
+}
+
+type checksums struct {
+	Checksum string `xml:"oc:checksum"`
 }
 
 type resourceType struct {
@@ -264,6 +271,9 @@ func newResponse(p string, e space.Entry) response {
 		}
 	} else {
 		pr.ContentLength = &e.Size
+		if e.MD5 != "" {
+			pr.Checksums = &checksums{"MD5:" + e.MD5}
+		}
 	}
 	if !e.Modified.IsZero() {
 		pr.LastModified = e.Modified.UTC().Format(http.TimeFormat)

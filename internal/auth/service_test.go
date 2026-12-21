@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -158,8 +159,17 @@ func TestLoginAndRestart(t *testing.T) {
 	}
 	for path, mode := range map[string]os.FileMode{s.path: 0600, filepath.Dir(s.path): 0700} {
 		info, err := os.Stat(path)
-		if err != nil || info.Mode().Perm() != mode {
-			t.Error("unexpected state permissions", err)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := info.Mode().Perm()
+		if runtime.GOOS == "windows" {
+			// Go mirrors the read-only attribute across all three permission
+			// classes on Windows. These bits do not describe the file's ACL.
+			got &= 0700
+		}
+		if got != mode {
+			t.Errorf("state permissions = %o, want %o", got, mode)
 		}
 	}
 	b, err := os.ReadFile(s.path)

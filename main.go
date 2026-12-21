@@ -104,7 +104,8 @@ func webDAV(base string, transport http.RoundTripper) http.Handler {
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
 			// The original download URL includes the space access token.
 			req.Header.Del("Referer")
-			if len(via) > 10 || req.Method != http.MethodGet || req.URL.Scheme != "https" {
+			// net/http may already have rewritten a redirected mutation to GET.
+			if len(via) > 10 || via[0].Method != http.MethodGet || req.URL.Scheme != "https" {
 				return http.ErrUseLastResponse
 			}
 			return nil

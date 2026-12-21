@@ -112,8 +112,8 @@ func (c *Client) List(ctx context.Context, p string) ([]space.Entry, error) {
 	}
 }
 
-// Download returns the successful object storage response, which the caller
-// must close. byteRange is an optional HTTP Range header value.
+// Download returns the object response, including a bodyless 416 for an
+// unsatisfiable range. The caller must close the response body.
 func (c *Client) Download(ctx context.Context, p, byteRange string) (*http.Response, error) {
 	rel, err := relPath(p)
 	if err != nil {
@@ -442,7 +442,7 @@ func (c *Client) do(ctx context.Context, r request, out any) error {
 	return nil
 }
 
-// call performs r and returns a 2xx response. When SMH explicitly rejects the
+// call performs r and returns a download or 2xx response. When SMH rejects the
 // access token, the request was not executed, so it is repeated once with a
 // replacement token.
 func (c *Client) call(ctx context.Context, r request) (*http.Response, error) {
@@ -486,6 +486,14 @@ func (c *Client) call(ctx context.Context, r request) (*http.Response, error) {
 			return nil, redact(err)
 		}
 		if resp.StatusCode/100 == 2 {
+			return resp, nil
+		}
+		if resp.StatusCode == http.StatusRequestedRangeNotSatisfiable && r.header.Get("Range") != "" {
+			// Preserve Content-Range for clients resuming a download, but never
+			// relay the storage provider's error body.
+			resp.Body.Close()
+			resp.Body, resp.ContentLength = http.NoBody, 0
+			resp.Header.Del("Content-Length")
 			return resp, nil
 		}
 		e := &apiError{Status: resp.StatusCode}

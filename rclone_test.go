@@ -63,7 +63,41 @@ func TestRclone(t *testing.T) {
 	}
 }
 
+func TestDAVUpstreamStatus(t *testing.T) {
+	cloud := &testCloud{t: t, files: map[string][]byte{"a": []byte("hello")}, redirectWrites: true}
+	srv := httptest.NewServer(protect("", webDAV("https://authd.test", cloud)))
+	defer srv.Close()
+	for _, method := range []string{"MKCOL", "DELETE", "MOVE", "COPY", "GET"} {
+		req, err := http.NewRequest(method, srv.URL+"/a", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if method == "GET" {
+			req.Header.Set("Range", "bytes=5-")
+		} else {
+			req.Header.Set("Destination", "/b")
+		}
+		res, err := srv.Client().Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		body, err := io.ReadAll(res.Body)
+		res.Body.Close()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if method == "GET" {
+			if res.StatusCode != 416 || res.Header.Get("Content-Range") != "bytes */5" || len(body) != 0 {
+				t.Errorf("unsatisfiable range returned %d %q and %d bytes", res.StatusCode, res.Header.Get("Content-Range"), len(body))
+			}
+		} else if res.StatusCode != 502 {
+			t.Errorf("redirected %s returned %d", method, res.StatusCode)
+		}
+	}
+}
+
 type testCloud struct {
+	redirectWrites        bool
 	mu                    sync.Mutex
 	t                     *testing.T
 	files                 map[string][]byte
@@ -115,6 +149,10 @@ func (c *testCloud) handle(w http.ResponseWriter, r *http.Request) {
 	endpoint, p, ok := strings.Cut(r.URL.Path, "/lib/space/")
 	if !ok {
 		w.WriteHeader(400)
+		return
+	}
+	if c.redirectWrites && r.Method != "GET" {
+		http.Redirect(w, r, "https://objects.test/?file=a", http.StatusSeeOther)
 		return
 	}
 	meta := func(name string) map[string]any {

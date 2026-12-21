@@ -42,7 +42,7 @@ type fake struct {
 
 func newFake(t *testing.T) (*fake, *Client) {
 	f := &fake{t: t, mux: http.NewServeMux(), routes: map[string]map[string]http.HandlerFunc{}, tokens: []string{"tok-1"}, valid: "tok-1"}
-	c := New(&http.Client{Transport: f}, f.source)
+	c := New(&http.Client{Transport: f}, f.source, "")
 	return f, c
 }
 

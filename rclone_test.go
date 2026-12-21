@@ -1,0 +1,173 @@
+package main
+
+import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"os"
+	"os/exec"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/ChrAlpha/sjtu-pan-authd/internal/space"
+)
+
+// Exercise the actual WebDAV client, HTTP listener, token cache and SMH
+// adapter together. Only the three remote hosts are simulated.
+func TestRclone(t *testing.T) {
+	binary, err := exec.LookPath("rclone")
+	if err != nil {
+		t.Skip("rclone is not on PATH")
+	}
+	cloud := &testCloud{t: t, files: map[string][]byte{}}
+	srv := httptest.NewServer(protect("", webDAV("https://authd.test", cloud)))
+	defer srv.Close()
+	run := func(input string, args ...string) string {
+		t.Helper()
+		cmd := exec.CommandContext(t.Context(), binary, append([]string{"--config", os.DevNull, "--retries", "1", "--low-level-retries", "1", "--webdav-url", srv.URL + "/", "--webdav-vendor", "other"}, args...)...)
+		cmd.Stdin = strings.NewReader(input)
+		var stderr bytes.Buffer
+		cmd.Stderr = &stderr
+		out, err := cmd.Output()
+		if err != nil {
+			t.Fatalf("rclone %v: %v %s", args, err, stderr.String())
+		}
+		return string(out)
+	}
+	name := "test #报告%.txt"
+	src := ":webdav:" + name
+	dst := ":webdav:copy"
+	run("sample data", "rcat", src)
+	if !strings.Contains(run("", "lsf", ":webdav:"), name) {
+		t.Error("file missing from directory")
+	}
+	run("", "copyto", src, dst)
+	run("", "moveto", dst, ":webdav:moved")
+	if got := run("", "cat", "--offset", "2", "--count", "3", ":webdav:moved"); got != "mpl" {
+		t.Errorf("unexpected range %q", got)
+	}
+	run("", "deletefile", ":webdav:moved")
+	if got := run("", "cat", src); got != "sample data" {
+		t.Errorf("original changed %q", got)
+	}
+	cloud.mu.Lock()
+	defer cloud.mu.Unlock()
+	if cloud.issued != 1 || cloud.copies != 1 || cloud.moves != 1 || len(cloud.files) != 1 {
+		t.Error("unexpected operation counts", cloud.issued, cloud.copies, cloud.moves, len(cloud.files))
+	}
+}
+
+type testCloud struct {
+	mu                    sync.Mutex
+	t                     *testing.T
+	files                 map[string][]byte
+	upload                []byte
+	name                  string
+	issued, copies, moves int
+}
+
+func (c *testCloud) RoundTrip(r *http.Request) (*http.Response, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	w := httptest.NewRecorder()
+	c.handle(w, r)
+	resp := w.Result()
+	resp.Request = r
+	return resp, nil
+}
+
+func (c *testCloud) handle(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	enc := json.NewEncoder(w)
+	switch r.URL.Host {
+	case "authd.test":
+		if r.URL.RequestURI() != "/v1/space-token" {
+			c.t.Error("file traffic reached authd")
+		}
+		c.issued++
+		enc.Encode(space.Token{LibraryID: "lib", SpaceID: "space", AccessToken: "short", ExpiresAt: time.Now().Add(time.Hour)})
+		return
+	case "objects.test":
+		if r.Referer() != "" || q.Has("access_token") {
+			c.t.Error("token leaked to storage")
+		}
+		if r.Method == "PUT" {
+			c.upload, _ = io.ReadAll(r.Body)
+		} else {
+			http.ServeContent(w, r, "", time.Time{}, bytes.NewReader(c.files[q.Get("file")]))
+		}
+		return
+	case "pan.sjtu.edu.cn":
+		if q.Get("access_token") != "short" {
+			c.t.Error("missing space token")
+		}
+	default:
+		c.t.Error("unexpected host")
+		w.WriteHeader(500)
+		return
+	}
+	endpoint, p, ok := strings.Cut(r.URL.Path, "/lib/space/")
+	if !ok {
+		w.WriteHeader(400)
+		return
+	}
+	meta := func(name string) map[string]any {
+		return map[string]any{"name": name, "type": "file", "size": len(c.files[name]), "modificationTime": "2026-01-03T00:00:00Z"}
+	}
+	switch r.Method + " " + endpoint {
+	case "GET /api/v1/directory":
+		if q.Has("info") {
+			if p == "" {
+				fmt.Fprint(w, `{"type":"dir"}`)
+			} else if _, ok := c.files[p]; ok {
+				enc.Encode(meta(p))
+			} else {
+				w.WriteHeader(404)
+			}
+			return
+		}
+		var items []any
+		for name := range c.files {
+			items = append(items, meta(name))
+		}
+		enc.Encode(map[string]any{"totalNum": len(items), "contents": items})
+	case "PUT /api/v1/file":
+		var op struct{ From, CopyFrom string }
+		json.NewDecoder(r.Body).Decode(&op)
+		switch {
+		case op.CopyFrom != "":
+			c.files[p] = c.files[op.CopyFrom]
+			c.copies++
+		case op.From != "":
+			c.files[p] = c.files[op.From]
+			delete(c.files, op.From)
+			c.moves++
+		default:
+			c.name = p
+			fmt.Fprint(w, `{"confirmKey":"confirm","domain":"objects.test","path":"/signed","headers":{"content-type":"application/octet-stream"}}`)
+		}
+	case "POST /api/v1/file":
+		if !q.Has("confirm") || p != "confirm" {
+			c.t.Error("missing upload confirmation")
+		}
+		c.files[c.name] = c.upload
+		enc.Encode(map[string]any{"path": []string{c.name}})
+	case "GET /api/v1/file":
+		w.Header().Set("Location", "https://objects.test/?file="+url.QueryEscape(p))
+		w.WriteHeader(http.StatusFound)
+	case "DELETE /api/v1/file":
+		if q.Get("permanent") != "0" {
+			c.t.Error("unexpected permanent delete")
+		}
+		delete(c.files, p)
+	default:
+		c.t.Errorf("unexpected SMH request %s %s", r.Method, endpoint)
+		w.WriteHeader(400)
+	}
+}

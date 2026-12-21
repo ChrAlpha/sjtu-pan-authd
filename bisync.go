@@ -39,9 +39,11 @@ func bisync(ctx context.Context, args []string, transport http.RoundTripper) err
 	if err != nil {
 		return err
 	}
-	if st, err := os.Stat(localDir); err != nil {
+	local, err := os.Stat(localDir)
+	if err != nil {
 		return err
-	} else if !st.IsDir() {
+	}
+	if !local.IsDir() {
 		return errors.New("LOCAL_DIR must be a directory")
 	}
 	remote := strings.TrimSuffix(flags.Arg(1), "/")
@@ -62,7 +64,11 @@ func bisync(ctx context.Context, args []string, transport http.RoundTripper) err
 	// A sync of the state directory would include live listings, backups
 	// and (on the authd host) the private login session.
 	stateDir := filepath.Join(dir, "sjtu-pan-authd")
-	if rel, err := filepath.Rel(localDir, stateDir); err == nil && filepath.IsLocal(rel) {
+	inside, err := containsDir(localDir, local, stateDir)
+	if err != nil {
+		return err
+	}
+	if inside {
 		return errors.New("LOCAL_DIR must not contain the sjtu-pan-authd configuration directory")
 	}
 	return space.WithBisyncLock(ctx, base, transport, func(ctx context.Context) error {
@@ -78,12 +84,19 @@ func bisync(ctx context.Context, args []string, transport http.RoundTripper) err
 		if err := os.MkdirAll(workDir, 0700); err != nil {
 			return err
 		}
+		cacheDir := md5Dir(tok)
+		if cacheDir != "" {
+			// Don't create new sync inputs while hashing the current ones.
+			if inside, err := containsDir(localDir, local, cacheDir); err != nil || inside {
+				cacheDir = ""
+			}
+		}
 		ln, err := net.Listen("tcp", "127.0.0.1:0")
 		if err != nil {
 			return err
 		}
 		srv := &http.Server{
-			Handler:           protect("", davHandler(transport, source, tok)),
+			Handler:           protect("", davHandler(transport, source, cacheDir)),
 			BaseContext:       func(net.Listener) context.Context { return ctx },
 			ReadHeaderTimeout: 10 * time.Second,
 		}
@@ -126,4 +139,35 @@ func bisync(ctx context.Context, args []string, transport http.RoundTripper) err
 		cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
 		return cmd.Run()
 	})
+}
+
+// containsDir checks both the spelling and the physical location. Rclone
+// follows a link used as its root. On first use, only a prefix of dir may
+// exist, so resolve that prefix before walking its physical parents.
+func containsDir(root string, info os.FileInfo, dir string) (bool, error) {
+	if rel, err := filepath.Rel(root, dir); err == nil && filepath.IsLocal(rel) {
+		return true, nil
+	}
+	resolved, err := filepath.EvalSymlinks(dir)
+	for errors.Is(err, fs.ErrNotExist) && dir != filepath.Dir(dir) {
+		dir = filepath.Dir(dir)
+		resolved, err = filepath.EvalSymlinks(dir)
+	}
+	if err != nil {
+		return false, err
+	}
+	for {
+		ancestor, err := os.Stat(resolved)
+		if err != nil {
+			return false, err
+		}
+		if os.SameFile(info, ancestor) {
+			return true, nil
+		}
+		parent := filepath.Dir(resolved)
+		if parent == resolved {
+			return false, nil
+		}
+		resolved = parent
+	}
 }

@@ -51,7 +51,8 @@ sjtu-pan-authd bisync "./PCDoc" "Documents/PCDoc" https://authd.example.ts.net:8
 - If both versions change, the cloud version keeps its name and rclone syncs a numbered local copy such as `notes.local1.md`. Run again on the first device to pick it up.
 - Deletions, including the removal involved in a rename, normally stop the run. To approve them for one run, add `--dry-run --max-delete 30`, inspect **all** proposed changes, then remove `--dry-run`. Choose the lowest suitable percentage per side (0–100, default 0). Stop syncing and restore accidental deletions from a backup or the Pan recycle bin.
 - The server admits one managed run at a time, including previews. Retry after the other job exits. Lock loss cancels the job, but detection can lag and completed writes remain. Avoid concurrent writes from the web UI, plain WebDAV, manual rclone jobs or a separate `authd`.
-- The bridge computes MD5 during complete downloads and confirmed uploads. It reuses results for matching size and CRC64 in the same personal space. Rclone compares size and checksum, downloading files with unknown hashes even during previews. This detects edits with unchanged size and timestamps. The disposable `sjtu-pan-authd/md5` cache lives under the user cache directory. Keep the listings and resync backups under `sjtu-pan-authd/bisync` in the user configuration directory private and separate from synced files.
+- The bridge computes MD5 during complete downloads and confirmed uploads. It reuses results for matching size and CRC64 in the same personal space. Rclone compares size and checksum to detect edits with unchanged size and timestamps. It downloads files with unknown hashes even during previews and may read them more than once.
+- Keep the listings and resync backups under `sjtu-pan-authd/bisync` in the user configuration directory private. The command rejects a local folder containing the application configuration directory. The disposable `sjtu-pan-authd/md5` cache under the user cache directory is disabled if it would be written inside the synced folder.
 
 ## 4. Run a persistent bridge for WebDAV apps
 
@@ -98,7 +99,7 @@ curl -sS -o /dev/null -w '%{http_code}\n' https://authd.example.ts.net:8443/_aut
 | Timeout or certificate error | Check Tailscale connectivity, DNS and the full HTTPS origin including the port. Keep TLS verification enabled. |
 | Connection refused on 8766 | Start `dav` on the same machine and in the same network namespace as the app. |
 | Bisync lock denied or lost | Check that `authd` was updated and restarted, the identity is authorized, and the HTTPS proxy supports WebSocket upgrades. Check both folders before retrying. A stale local rclone lock may take about two minutes to expire. |
-| Access test failed or listings missing | Verify both folders and their `RCLONE_TEST` files. Retry an interrupted sync normally first. Use the preview and resync steps only for initialization or when the listings must be rebuilt. |
+| Access test failed or listings missing | Verify both folders and their `RCLONE_TEST` files. Retry normally first. After an interruption just after initialization, rclone may have no prior listings to recover. If listings are still missing, back up both sides, preview and resync, then check the printed backup directory for any unsynced local edits. |
 | WebDAV 502 | Check the central status first. If it is 204, check local DNS, proxy routing and connectivity to Pan and object storage. |
 | Large uploads fail | Check local temporary disk space. Uploads without a known length are buffered on this device. |
 

@@ -149,6 +149,66 @@ func TestBisyncArguments(t *testing.T) {
 	}
 }
 
+func TestBisyncDirectoryAliases(t *testing.T) {
+	docs, links := t.TempDir(), t.TempDir()
+	alias := filepath.Join(links, "alias")
+	if err := os.Symlink(docs, alias); err != nil {
+		t.Skipf("directory symlinks unavailable: %v", err)
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusForbidden)
+	}))
+	defer srv.Close()
+	check := func(root, home, want string) {
+		t.Helper()
+		setClientHome(t, home)
+		err := run([]string{"bisync", "--resync", "--dry-run", root, "PCDoc", srv.URL})
+		if err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("root %q, home %q: %v, want %q", root, home, err, want)
+		}
+	}
+	check(alias, filepath.Join(docs, "future", "config"), "configuration directory")
+	check(docs, filepath.Join(alias, "future", "config"), "configuration directory")
+	check(alias, t.TempDir(), "authd denied access")
+	setClientHome(t, docs)
+	dir, err := os.UserConfigDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(dir, "sjtu-pan-authd"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	check(alias, docs, "configuration directory")
+}
+
+func TestBisyncCacheUnderLocalRoot(t *testing.T) {
+	if _, err := exec.LookPath("rclone"); err != nil {
+		t.Skip("rclone is not on PATH")
+	}
+	local := t.TempDir()
+	setClientHome(t, t.TempDir())
+	t.Setenv("XDG_CACHE_HOME", local)
+	t.Setenv("LocalAppData", local)
+	if dir, err := os.UserCacheDir(); err != nil || dir != local {
+		t.Skip("system cache directory cannot be redirected independently")
+	}
+	if err := os.WriteFile(filepath.Join(local, "RCLONE_TEST"), nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	cloud := &testCloud{t: t, root: "PCDoc", files: map[string][]byte{"PCDoc/RCLONE_TEST": {}, "PCDoc/file": []byte("contents")}}
+	srv := httptest.NewServer(protect("", new(auth.Service).Handler()))
+	defer srv.Close()
+	if err := bisync(t.Context(), []string{"--resync", local, "PCDoc", srv.URL}, cloud); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(local, "sjtu-pan-authd")); !os.IsNotExist(err) {
+		t.Fatal("sync created a cache inside the local folder")
+	}
+	if b, err := os.ReadFile(filepath.Join(local, "file")); err != nil || string(b) != "contents" {
+		t.Fatalf("download without cache: %q, %v", b, err)
+	}
+}
+
 // Exercise the same authd lock and on-demand bridge across independent rclone
 // processes. Only the token, SMH and object-storage requests are simulated.
 func TestBisync(t *testing.T) {

@@ -113,18 +113,21 @@ func webDAV(base string, transport http.RoundTripper) http.Handler {
 	if err != nil {
 		log.Printf("%v (will retry on access)", err)
 	}
-	return davHandler(transport, source, tok)
+	return davHandler(transport, source, md5Dir(tok))
 }
 
 func spaceKey(tok space.Token) string {
 	return fmt.Sprintf("%x", sha256.Sum256([]byte(tok.LibraryID+"\x00"+tok.SpaceID)))
 }
 
-func davHandler(transport http.RoundTripper, source space.Source, tok space.Token) http.Handler {
-	var cacheDir string
+func md5Dir(tok space.Token) string {
 	if dir, err := os.UserCacheDir(); err == nil && tok.SpaceID != "" {
-		cacheDir = filepath.Join(dir, "sjtu-pan-authd", "md5", spaceKey(tok))
+		return filepath.Join(dir, "sjtu-pan-authd", "md5", spaceKey(tok))
 	}
+	return ""
+}
+
+func davHandler(transport http.RoundTripper, source space.Source, cacheDir string) http.Handler {
 	client := &http.Client{
 		Transport: transport,
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {

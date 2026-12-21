@@ -1,0 +1,52 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>交大云盘 · 扫码登录</title>
+<style>
+[hidden] { display: none }
+* { box-sizing: border-box }
+body { margin: 0; min-height: 100svh; display: grid; place-items: center; color: #152949; background: #f1f4f9; font: 16px/1.6 system-ui, sans-serif }
+main { width: min(92%, 410px); border-radius: 22px; background: white; box-shadow: 0 12px 50px #172f5712; overflow: hidden; text-align: center }
+header { display: flex; align-items: center; gap: 12px; background: #142f55; padding: 18px 26px; color: white; font-weight: 600; letter-spacing: .04em }
+header span { margin-left: auto; color: #bcd2f1; font: 14px monospace }
+section { padding: 34px 20px 28px }
+h1 { font-size: 24px; margin: 0 }
+p { font-size: 14px; margin: 6px 0 0; color: #566981 }
+#box { width: 224px; height: 224px; margin: 25px auto; padding: 10px; display: grid; place-items: center; border: 1px solid #dee5ef; border-radius: 16px; color: #24634c }
+img { width: 100%; image-rendering: pixelated }
+button { border: 1px solid #cdd9e8; color: #174981; background: white; border-radius: 9px; font: inherit; font-size: 14px; cursor: pointer; padding: 9px 22px }
+button:hover { background: #f1f6fc }
+button:disabled { color: #687d98; cursor: wait }
+footer { background: #f9fafd; color: #526680; font-size: 13px; padding: 16px }
+</style>
+<script src="/_auth/login.js" defer></script>
+</head>
+<body>
+<main>
+<header>
+<svg aria-hidden="true" width="30" height="26" viewBox="0 0 30 26" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+<path d="M10 21H8a6 6 0 0 1-1-12 8 8 0 0 1 16 1 5.5 5.5 0 0 1 0 11h-3M15 23V11m-4 4 4-4 4 4"/>
+</svg>
+交大云盘<span>authd</span>
+</header>
+<section>
+<div aria-live="polite">
+<h1>正在检查登录状态</h1>
+<p>请稍候</p>
+</div>
+<div id="box">
+<img alt="交我办登录二维码" hidden>
+<svg hidden id="check" width="88" height="88" viewBox="0 0 88 88" fill="none">
+<circle cx="44" cy="44" r="43" fill="#e3f4ee"/>
+<path d="M25 45l13 13 25-28" stroke="currentColor" stroke-width="5" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>
+</div>
+<button disabled>获取二维码</button>
+<noscript>请启用 JavaScript 以扫码登录。</noscript>
+</section>
+<footer>仅用于此设备上的个人空间同步服务</footer>
+</main>
+</body>
+</html>

@@ -38,3 +38,12 @@ type Drive interface {
 	Remove(ctx context.Context, path string) error
 	Move(ctx context.Context, src, dst string, overwrite bool) error
 }
+
+func (t Token) Valid() bool {
+	return t.LibraryID != "" && t.SpaceID != "" && t.AccessToken != "" && time.Now().Before(t.ExpiresAt)
+}
+
+// Refresh a little ahead of expiry so a token survives the next network hop.
+func (t Token) Fresh() bool {
+	return t.Valid() && time.Until(t.ExpiresAt) > time.Minute
+}

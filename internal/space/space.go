@@ -36,6 +36,7 @@ type Drive interface {
 	Upload(ctx context.Context, path string, body io.Reader, size int64) error
 	Mkdir(ctx context.Context, path string) error
 	Remove(ctx context.Context, path string) error
+	Copy(ctx context.Context, src, dst string, overwrite bool) error
 	Move(ctx context.Context, src, dst string, overwrite bool) error
 }
 

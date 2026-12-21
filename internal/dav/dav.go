@@ -16,7 +16,7 @@ import (
 	"github.com/ChrAlpha/sjtu-pan-authd/internal/space"
 )
 
-const allow = "OPTIONS, PROPFIND, GET, HEAD, PUT, MKCOL, DELETE, MOVE"
+const allow = "OPTIONS, PROPFIND, GET, HEAD, PUT, MKCOL, DELETE, MOVE, COPY"
 
 type handler struct {
 	drive space.Drive
@@ -48,8 +48,8 @@ func (h handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		status = h.mkcol(r, p)
 	case http.MethodDelete:
 		status = h.delete(r, p)
-	case "MOVE":
-		status = h.move(r, p)
+	case "MOVE", "COPY":
+		status = h.transfer(r, p)
 	default:
 		w.Header().Set("Allow", allow)
 		status = http.StatusMethodNotAllowed
@@ -199,7 +199,7 @@ func (h handler) delete(r *http.Request, p string) int {
 	return http.StatusNoContent
 }
 
-func (h handler) move(r *http.Request, src string) int {
+func (h handler) transfer(r *http.Request, src string) int {
 	u, err := url.Parse(r.Header.Get("Destination"))
 	if err != nil || u.Path == "" {
 		return http.StatusBadRequest
@@ -219,7 +219,11 @@ func (h handler) move(r *http.Request, src string) int {
 	if src == "/" || dst == "/" || strings.HasPrefix(dst+"/", src+"/") {
 		return http.StatusForbidden
 	}
-	if err := h.drive.Move(r.Context(), src, dst, overwrite); err != nil {
+	transfer := h.drive.Move
+	if r.Method == "COPY" {
+		transfer = h.drive.Copy
+	}
+	if err := transfer(r.Context(), src, dst, overwrite); err != nil {
 		if errors.Is(err, fs.ErrExist) && !overwrite {
 			return http.StatusPreconditionFailed
 		}

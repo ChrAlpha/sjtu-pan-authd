@@ -176,6 +176,14 @@ func (d *fakeDrive) Remove(_ context.Context, p string) error {
 }
 
 func (d *fakeDrive) Move(_ context.Context, src, dst string, overwrite bool) error {
+	return d.transfer(src, dst, overwrite, true)
+}
+
+func (d *fakeDrive) Copy(_ context.Context, src, dst string, overwrite bool) error {
+	return d.transfer(src, dst, overwrite, false)
+}
+
+func (d *fakeDrive) transfer(src, dst string, overwrite, move bool) error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	if d.err != nil {
@@ -188,7 +196,9 @@ func (d *fakeDrive) Move(_ context.Context, src, dst string, overwrite bool) err
 	if _, err := d.stat(dst); err == nil && !overwrite {
 		return fs.ErrExist
 	}
-	delete(d.files, src)
+	if move {
+		delete(d.files, src)
+	}
 	d.files[dst] = b
 	return nil
 }
@@ -238,7 +248,7 @@ func TestOptions(t *testing.T) {
 	if got := resp.Header.Get("Allow"); got != allow {
 		t.Errorf("Allow = %q", got)
 	}
-	for _, m := range []string{"LOCK", "PROPPATCH", "COPY", "POST"} {
+	for _, m := range []string{"LOCK", "PROPPATCH", "POST"} {
 		resp, _ := do(t, srv, m, "/a", nil)
 		wantStatus(t, resp, http.StatusMethodNotAllowed)
 	}
@@ -476,6 +486,19 @@ func TestDelete(t *testing.T) {
 	}
 	if !d.dirs["/d"] || !d.dirs["/"] {
 		t.Error("root delete removed something")
+	}
+}
+
+func TestCopy(t *testing.T) {
+	d := newFakeDrive()
+	d.files["/original"] = []byte("data")
+	srv := serve(t, d)
+	resp, _ := do(t, srv, "COPY", "/original", nil, "Destination", srv.URL+"/copy")
+	wantStatus(t, resp, http.StatusCreated)
+	resp, _ = do(t, srv, "COPY", "/original", nil, "Destination", "/copy", "Overwrite", "F")
+	wantStatus(t, resp, http.StatusPreconditionFailed)
+	if string(d.files["/original"]) != "data" || string(d.files["/copy"]) != "data" {
+		t.Error("copy lost data")
 	}
 }
 

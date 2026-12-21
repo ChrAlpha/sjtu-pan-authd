@@ -29,6 +29,7 @@ func (s *Service) Handler() http.Handler {
 	mux.HandleFunc("GET /_auth/status", s.serveToken)
 	mux.HandleFunc("POST /_auth", s.serveLogin)
 	mux.HandleFunc("GET /v1/space-token", s.serveToken)
+	mux.HandleFunc("GET /v1/bisync-lock", s.serveBisyncLock)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
 		w.Header().Set("Referrer-Policy", "no-referrer")

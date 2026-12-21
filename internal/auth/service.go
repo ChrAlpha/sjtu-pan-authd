@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/ChrAlpha/sjtu-pan-authd/internal/space"
@@ -27,6 +28,8 @@ type Service struct {
 	mu      sync.Mutex
 	session session
 	token   space.Token
+
+	bisync atomic.Bool
 }
 
 func Open(path string, transport http.RoundTripper) (*Service, error) {

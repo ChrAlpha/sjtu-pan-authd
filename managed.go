@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"os/exec"
@@ -67,22 +68,35 @@ func (p *profile) statusFile() string {
 	return filepath.Join(p.state, filepath.Base(p.dir)+".status.json")
 }
 
+func (p *profile) prepare(dry bool) error {
+	err := p.read()
+	if err == nil {
+		err = p.outside()
+	}
+	if err == nil || dry {
+		return err
+	}
+	// Report failed login startup using only an existing, private status
+	// location. Never create state based on a rejected configuration.
+	var rep report
+	if _, e := boundary.Identity(p.state); e == nil && readJSON(p.statusFile(), &rep) == nil {
+		rep.Attempt, rep.Result, rep.Retry, rep.Partial = time.Now(), err.Error(), nil, false
+		for i := range rep.Phases {
+			rep.Phases[i].Result = "pending"
+			rep.Phases[i].Plan = changes{}
+		}
+		saveJSON(p.statusFile(), rep)
+	}
+	return err
+}
+
 func (c client) attempt(ctx context.Context, file string, opt options, backoff time.Duration) (error, time.Duration) {
 	p, err := profileAt(file)
 	if err != nil {
 		return err, -1
 	}
 	var rep report
-	err = p.read()
-	if err == nil {
-		err = p.outside()
-	}
-	if err != nil {
-		// If the configuration is gone, only update an existing status file.
-		if !opt.dry && err == errConfig && readJSON(p.statusFile(), &rep) == nil {
-			rep.Attempt, rep.Result, rep.Retry = time.Now(), err.Error(), nil
-			saveJSON(p.statusFile(), rep)
-		}
+	if err := p.prepare(opt.dry); err != nil {
 		return err, -1
 	}
 	if os.MkdirAll(p.state, 0700) != nil {
@@ -190,6 +204,9 @@ func (c client) run(ctx context.Context, p *profile, opt options, rep *report) e
 		}
 		round, stop := context.WithCancelCause(held)
 		defer stop(nil)
+		for _, s := range stages {
+			s.stop = stop
+		}
 		pinned := func(ctx context.Context, rejected string) (space.Token, error) {
 			next, e := source(ctx, rejected)
 			if e != nil {
@@ -237,7 +254,7 @@ type managedTransport struct {
 func (t managedTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 	if r.Method != "GET" && r.Method != "HEAD" {
 		// In particular, recheck before confirming an in-flight upload.
-		if err := t.p.checkLocal(); err != nil {
+		if err := t.p.checkLocal(true); err != nil {
 			t.stop(err)
 			if r.Body != nil {
 				r.Body.Close()
@@ -248,8 +265,24 @@ func (t managedTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 	resp, err := t.base.RoundTrip(r)
 	if r.Context().Err() == nil && (err != nil || resp.StatusCode >= 500 || resp.StatusCode == 429) {
 		t.stop(errNetwork)
+	} else if err == nil && resp.Body != nil {
+		resp.Body = &managedBody{resp.Body, r.Context(), t.stop}
 	}
 	return resp, err
+}
+
+type managedBody struct {
+	io.ReadCloser
+	ctx  context.Context
+	stop context.CancelCauseFunc
+}
+
+func (b *managedBody) Read(buf []byte) (int, error) {
+	n, err := b.ReadCloser.Read(buf)
+	if err != nil && err != io.EOF && b.ctx.Err() == nil {
+		b.stop(errNetwork)
+	}
+	return n, err
 }
 
 func authFailure(err error) error {
@@ -264,7 +297,7 @@ func authFailure(err error) error {
 }
 
 func (c client) sync(ctx context.Context, p *profile, drive space.Drive, key string, registered bool, stages []*stage, rep *report) error {
-	if err := p.checkRemote(ctx, drive); err != nil {
+	if err := p.checkRemote(ctx, drive, stages); err != nil {
 		return err
 	}
 	opt := stages[0].opt
@@ -278,6 +311,9 @@ func (c client) sync(ctx context.Context, p *profile, drive space.Drive, key str
 		}
 		s.failed = s.inspect(ctx, c.load)
 		rep.Phases[s.i].Plan = s.plan
+		for _, r := range s.local {
+			s.owners[r.LocalID] = s.i
+		}
 		if s.failed != nil {
 			rep.Phases[s.i].Result = s.failed.Error()
 			if !registered || opt.resync || s.failed != errCredential && s.failed != errCrypt {
@@ -286,7 +322,7 @@ func (c client) sync(ctx context.Context, p *profile, drive space.Drive, key str
 			partial = true
 		}
 	}
-	if err := p.checkLocal(); err != nil {
+	if err := p.checkLocal(true); err != nil {
 		return err
 	}
 	if !registered && !opt.dry {
@@ -308,7 +344,7 @@ func (c client) sync(ctx context.Context, p *profile, drive space.Drive, key str
 				case <-monitored.Done():
 					return
 				case <-ticker.C:
-					if e := p.checkLocal(); e != nil {
+					if e := p.checkLocal(!opt.resync); e != nil {
 						cancel(e)
 						return
 					}
@@ -325,16 +361,14 @@ func (c client) sync(ctx context.Context, p *profile, drive space.Drive, key str
 		if s.failed != nil {
 			continue
 		}
-		if err := p.checkLocal(); err != nil {
+		if err := p.checkLocal(true); err != nil {
 			return err
 		}
 		if boundary.Scan(p.Sync.Local, p.paths, p.Filters.Exclude) != nil {
 			return errBoundary
 		}
-		if _, err := p.identify(true); err != nil {
-			return err
-		}
-		if err := p.checkRemote(ctx, drive); err != nil {
+
+		if err := p.checkRemote(ctx, drive, stages); err != nil {
 			return err
 		}
 		status := &rep.Phases[s.i]
@@ -357,6 +391,12 @@ func (c client) sync(ctx context.Context, p *profile, drive space.Drive, key str
 			status.Result = "ok"
 		}
 	}
+	if err := p.checkLocal(true); err != nil {
+		return err
+	}
+	if err := p.checkRemote(ctx, drive, stages); err != nil {
+		return err
+	}
 	if partial {
 		return errPartial
 	}
@@ -375,11 +415,7 @@ func watchOrStatus(ctx context.Context, command, file string, t http.RoundTrippe
 		}
 		return json.NewEncoder(os.Stdout).Encode(rep)
 	}
-	if err := p.read(); err != nil {
-		notify(ctx)
-		return err
-	}
-	if err := p.outside(); err != nil {
+	if err := p.prepare(false); err != nil {
 		notify(ctx)
 		return err
 	}
@@ -394,7 +430,7 @@ func watchOrStatus(ctx context.Context, command, file string, t http.RoundTrippe
 	c := client{t, credential.LoadContext}
 	var previous error
 	backoff := 5 * time.Second
-	return schedule.Run(ctx, p.Sync.Local, p.debounce, p.poll, func(ctx context.Context) time.Duration {
+	return schedule.Run(ctx, p.Sync.Local, p.debounce, p.poll, p.ignored, func(ctx context.Context) time.Duration {
 		err, delay := c.attempt(ctx, file, options{}, backoff)
 		if err != nil && err != previous && ctx.Err() == nil {
 			fmt.Fprintln(os.Stderr, err)

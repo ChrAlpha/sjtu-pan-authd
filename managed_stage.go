@@ -5,6 +5,7 @@ import (
 	"crypto/md5"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"net/url"
 	"os"
@@ -14,6 +15,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/ChrAlpha/sjtu-pan-authd/internal/boundary"
 	"github.com/ChrAlpha/sjtu-pan-authd/internal/credential"
 	"github.com/ChrAlpha/sjtu-pan-authd/internal/dav"
 	"github.com/ChrAlpha/sjtu-pan-authd/internal/rclonecmd"
@@ -41,6 +43,7 @@ type stage struct {
 	local, remote inventory
 	plan          changes
 	failed        error
+	stop          context.CancelCauseFunc
 }
 
 func (s *stage) file() string { return filepath.Join(s.p.dir, fmt.Sprintf("stage-%d.json", s.i)) }
@@ -68,7 +71,7 @@ func (s *stage) commit(work string) error {
 	if err != nil {
 		return errState
 	}
-	next := checkpoint{Files: s.remote, Listings: map[string][]byte{}, Success: time.Now()}
+	next := s.snapshot(map[string][]byte{})
 	for _, d := range entries {
 		if strings.HasSuffix(d.Name(), ".lst") {
 			b, err := os.ReadFile(filepath.Join(work, d.Name()))
@@ -81,10 +84,19 @@ func (s *stage) commit(work string) error {
 	if len(next.Listings) != 2 {
 		return errState
 	}
+	return s.publish(next)
+}
+
+func (s *stage) snapshot(listings map[string][]byte) checkpoint {
+	next := checkpoint{Files: s.remote, Listings: listings, Success: time.Now()}
 	for name, r := range next.Files {
 		r.LocalID = s.local[name].LocalID
 		next.Files[name] = r
 	}
+	return next
+}
+
+func (s *stage) publish(next checkpoint) error {
 	next.Checksum = fingerprint(next)
 	return saveJSON(s.file(), next)
 }
@@ -118,8 +130,24 @@ func (s *stage) bridge(ctx context.Context, write bool, fn func(string) error) e
 				return
 			}
 		}
+		// Only forward ordinary uploads from files inspected as ordinary.
+		// A numbered conflict rename keeps its file ID. A new edit arriving
+		// after preflight can safely wait for the next round.
+		if s.i == 0 && r.Method == "PUT" {
+			rel := strings.TrimPrefix(path.Clean(r.URL.Path), s.p.remote(0)+"/")
+			id, err := boundary.FileID(filepath.Join(s.p.local(0), filepath.FromSlash(rel)))
+			owner, known := s.owners[id]
+			if err != nil || !known || owner != 0 {
+				s.stop(errBoundary)
+				w.WriteHeader(http.StatusForbidden)
+				return
+			}
+		}
 		if !read || r.Method == "GET" {
-			if err := s.p.checkLocal(); err != nil {
+			// --backup-dir1 can temporarily move a local marker during a
+			// cloud-first resync. Require it again before any upstream mutation.
+			if err := s.p.checkLocal(!read || !s.opt.resync); err != nil {
+				s.stop(err)
 				w.WriteHeader(http.StatusForbidden)
 				return
 			}
@@ -164,7 +192,7 @@ func (s *stage) inspect(ctx context.Context, load func(context.Context, string) 
 			return errMarker
 		}
 		if old := s.last.Files[marker].CipherPath; old != "" {
-			if _, ok := raw[old]; !ok {
+			if e, ok := raw[old]; !ok || e.Dir {
 				return errMarker
 			}
 		}
@@ -189,6 +217,13 @@ func (s *stage) inspect(ctx context.Context, load func(context.Context, string) 
 	if err != nil {
 		return err
 	}
+	for _, pair := range [][2]inventory{{s.local, s.remote}, {s.remote, s.local}} {
+		for name := range pair[0] {
+			if path.Base(name) == marker && pair[1][name].Sum == "" {
+				return errMarker
+			}
+		}
+	}
 	previous := s.last.Files
 	if s.opt.resync {
 		previous = nil
@@ -202,6 +237,12 @@ func (s *stage) inspect(ctx context.Context, load func(context.Context, string) 
 
 func (s *stage) execute(ctx context.Context) error {
 	if !s.opt.resync && s.plan == (changes{}) && sameBaseline(s.local, s.last.Files) {
+		if !s.opt.dry {
+			next := s.snapshot(s.last.Listings)
+			if !maps.Equal(next.Files, s.last.Files) {
+				return s.publish(next)
+			}
+		}
 		return nil
 	}
 	work, err := os.MkdirTemp(s.p.state, "run-")
@@ -257,7 +298,7 @@ func (s *stage) execute(ctx context.Context) error {
 		cmd := rclonecmd.Command(ctx, args...)
 		cmd.Env = append(cmd.Env, s.env...)
 		if err := cmd.Run(); err != nil {
-			if e := s.p.checkLocal(); e != nil {
+			if e := s.p.checkLocal(true); e != nil {
 				return e
 			}
 			return errTransfer
@@ -265,7 +306,7 @@ func (s *stage) execute(ctx context.Context) error {
 		if s.opt.dry {
 			return nil
 		}
-		if err := s.p.checkLocal(); err != nil {
+		if err := s.p.checkLocal(true); err != nil {
 			return err
 		}
 		if s.i == 0 {
@@ -313,8 +354,8 @@ func sameBaseline(a, b inventory) bool {
 	return true
 }
 
-func (p *profile) checkLocal() error {
-	ids, err := p.identify(false)
+func (p *profile) checkLocal(markers bool) error {
+	ids, err := p.identify(markers)
 	if err != nil {
 		return err
 	}
@@ -333,7 +374,7 @@ func (p *profile) checkLocal() error {
 	return nil
 }
 
-func (p *profile) checkRemote(ctx context.Context, d space.Drive) error {
+func (p *profile) checkRemote(ctx context.Context, d space.Drive, stages []*stage) error {
 	var ids []string
 	for i := 0; i <= len(p.paths); i++ {
 		root := p.remote(i)
@@ -351,12 +392,24 @@ func (p *profile) checkRemote(ctx context.Context, d space.Drive) error {
 	} else if !slices.Equal(p.approved.RemoteIDs, ids) {
 		return errBoundary
 	}
-	e, err := d.Stat(ctx, p.remote(0)+"/"+marker)
-	if err != nil && !errors.Is(err, os.ErrNotExist) {
-		return driveError(err)
-	}
-	if err != nil || e.Dir {
-		return errMarker
+	for _, s := range stages {
+		name := marker
+		if s.i != 0 {
+			name = s.remote[marker].CipherPath
+			if name == "" {
+				name = s.last.Files[marker].CipherPath
+			}
+			if name == "" {
+				continue
+			} // First enrollment needs the crypt inventory.
+		}
+		e, err := d.Stat(ctx, p.remote(s.i)+"/"+name)
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			return driveError(err)
+		}
+		if err != nil || e.Dir {
+			return errMarker
+		}
 	}
 	return nil
 }

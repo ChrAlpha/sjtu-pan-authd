@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -165,4 +166,69 @@ func TestManagedLockVaultOutage(t *testing.T) {
 	}
 	f.c.transport = f.cloud
 	f.must(options{})
+}
+
+type interruptedBody struct{ io.ReadCloser }
+
+func (interruptedBody) Read([]byte) (int, error) { return 0, io.ErrUnexpectedEOF }
+
+func TestManagedLockInterruptedBody(t *testing.T) {
+	f := newFixture(t, "Recovery")
+	f.must(options{resync: true})
+	put(t, f.root, "pending", "edit")
+	f.c.transport = lockTransport(func(r *http.Request) (*http.Response, error) {
+		resp, err := f.cloud.RoundTrip(r)
+		if err == nil && r.URL.Host == "objects.test" && r.Method == "GET" {
+			resp.Body = interruptedBody{resp.Body}
+		}
+		return resp, err
+	})
+	if err, delay := f.c.attempt(t.Context(), f.file, options{}, 5*time.Second); err != errNetwork || delay != 5*time.Second || f.cloud.files["Sync/pending"] != nil {
+		t.Fatalf("truncated response: %v, %v, uploaded=%v", err, delay, f.cloud.files["Sync/pending"] != nil)
+	}
+}
+
+func TestManagedMoveBeforeUpload(t *testing.T) {
+	for _, when := range []string{"atomic-save", "during-scan"} {
+		t.Run(when, func(t *testing.T) {
+			f := newFixture(t, "Recovery")
+			f.must(options{resync: true})
+			src := filepath.Join(f.root, "Recovery", "nested", "private.txt")
+			moved := filepath.Join(f.root, "moved.txt")
+			move := func() {
+				if err := os.Rename(src, moved); err != nil {
+					t.Fatal(err)
+				}
+				put(t, f.root, "Recovery/nested/private.txt", "replacement")
+			}
+			if when == "atomic-save" {
+				put(t, f.root, "Recovery/tmp", "sensitive-Recovery")
+				if err := os.Rename(filepath.Join(f.root, "Recovery", "tmp"), src); err != nil {
+					t.Fatal(err)
+				}
+				f.must(options{})
+				move()
+			} else {
+				put(t, f.root, "ordinary", "change")
+			}
+			checks := 0
+			var requests atomic.Int32
+			f.c.transport = lockTransport(func(r *http.Request) (*http.Response, error) {
+				if when == "during-scan" && strings.HasSuffix(r.URL.Path, "/Sync/RCLONE_TEST") && r.URL.Query().Has("info") {
+					checks++
+					if checks == 2 {
+						move()
+					}
+				}
+				if r.Method != "GET" && strings.HasSuffix(r.URL.Path, "/moved.txt") {
+					requests.Add(1)
+				}
+				return f.cloud.RoundTrip(r)
+			})
+			err := f.run(options{})
+			if err != errBoundary || requests.Load() != 0 || f.cloud.files["Sync/moved.txt"] != nil || f.cloud.uploads["Sync/moved.txt"] != nil {
+				t.Fatalf("move not blocked before transfer: %v, %d upstream writes", err, requests.Load())
+			}
+		})
+	}
 }

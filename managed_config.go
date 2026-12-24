@@ -167,11 +167,18 @@ func matches(pattern, rel string) bool {
 	}
 	return first == pattern
 }
-func (p *profile) excluded(rel string) bool {
+func (p *profile) ignored(rel string) bool {
 	for _, x := range p.Filters.Exclude {
 		if matches(x, rel) {
 			return true
 		}
+	}
+	return false
+}
+
+func (p *profile) excluded(rel string) bool {
+	if p.ignored(rel) {
+		return true
 	}
 	for _, x := range p.paths {
 		if below(boundary.Key(rel), boundary.Key(x)) {
@@ -292,6 +299,7 @@ func rejectOverlap(state, except, local, remote string) error {
 	if err != nil {
 		return errBoundary
 	}
+	ids := map[string]bool{}
 	for _, d := range entries {
 		dir := filepath.Join(roots, d.Name())
 		if dir == except {
@@ -304,22 +312,41 @@ func rejectOverlap(state, except, local, remote string) error {
 		if overlap(local, m.Local) || overlap(abs, m.Local) || overlap(remote, m.Remote) {
 			return errOverlap
 		}
-		for a := abs; ; a = filepath.Dir(a) {
-			id, err := boundary.Identity(a)
-			if err != nil {
-				return errBoundary
-			}
-			for _, saved := range m.IDs {
-				if id == saved {
-					return errOverlap
-				}
-			}
-			if a == filepath.Dir(a) {
-				break
-			}
+		for _, id := range m.IDs {
+			ids[id] = true
 		}
 	}
-	return nil
+	if len(ids) == 0 {
+		return nil
+	}
+	check := func(dir string) error {
+		id, err := boundary.Identity(dir)
+		if err != nil {
+			return errBoundary
+		}
+		if ids[id] {
+			return errOverlap
+		}
+		return nil
+	}
+	for parent := filepath.Dir(abs); ; parent = filepath.Dir(parent) {
+		if err := check(parent); err != nil {
+			return err
+		}
+		if filepath.Dir(parent) == parent {
+			break
+		}
+	}
+	// A registered root or vault may have moved below a different parent.
+	return filepath.WalkDir(abs, func(name string, d os.DirEntry, err error) error {
+		if err != nil {
+			return errBoundary
+		}
+		if d.IsDir() {
+			return check(name)
+		}
+		return nil
+	})
 }
 
 func (p *profile) registered() (bool, error) {

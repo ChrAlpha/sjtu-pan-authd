@@ -1,6 +1,6 @@
 # SJTU Pan WebDAV for Tailscale devices
 
-Each device uses a local WebDAV bridge, either on demand with `bisync` or continuously with `dav`. It requests a short-lived grant from the central `authd` service over Tailscale HTTPS and transfers files directly to and from SJTU Pan and its object storage. All authorized devices access **the same personal space**.
+Each device uses a local WebDAV bridge on demand with `bisync`, during scheduled rounds with `watch`, or continuously with `dav`. For a managed root with encrypted subtrees see the [configuration, migration and rollback guide](README.md#统一目录自动同步). The positional examples below apply only to unmanaged folders. It requests a short-lived grant from the central `authd` service over Tailscale HTTPS and transfers files directly to and from SJTU Pan and its object storage. All authorized devices access **the same personal space**.
 
 Replace `https://authd.example.ts.net:8443` throughout with the HTTPS origin from the service operator. Keep the port. Use the DNS name so the certificate matches.
 

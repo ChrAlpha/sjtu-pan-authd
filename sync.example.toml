@@ -1,0 +1,15 @@
+# Copy outside the sync tree. On macOS use an absolute path such as
+# /Users/example/Sync. Prepare both roots and verify existing crypt first.
+[sync]
+local = 'D:\ExampleSync'
+remote = 'Sync'
+authd_url = 'https://authd.example.ts.net:8443'
+debounce = '10s'
+poll_interval = '5m'
+
+[[encrypted]]
+path = 'Recovery'
+credential = 'sjtu-pan-recovery'
+
+[filters]
+exclude = ['Recovery-previous-*']

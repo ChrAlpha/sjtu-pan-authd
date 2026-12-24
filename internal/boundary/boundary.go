@@ -68,9 +68,9 @@ func identify(path string, dir bool) (string, error) {
 	return n.id, nil
 }
 
-// Scan checks metadata only. Require the actual spelling used by the
-// anchored filters: rclone's --ignore-case does not normalize Unicode.
-func Scan(root string, protected, excludes []string) error {
+// Walk validates the tree and reports physical identities in the same pass.
+// Excluded history and its children never enter the ownership inventory.
+func Walk(root string, protected, excludes []string, visit func(rel, id string) error) error {
 	root = filepath.Clean(root)
 	id, err := Identity(root)
 	if err != nil {
@@ -136,6 +136,9 @@ func Scan(root string, protected, excludes []string) error {
 					return filepath.SkipDir
 				}
 			}
+		}
+		if visit != nil && path != root {
+			return visit(rel, n.id)
 		}
 		return nil
 	})

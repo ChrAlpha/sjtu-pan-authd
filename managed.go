@@ -155,16 +155,14 @@ func (c client) attempt(ctx context.Context, file string, opt options, backoff t
 
 func (c client) run(ctx context.Context, p *profile, opt options, rep *report) error {
 	var err error
-	if err = rejectOverlap(p.state, p.dir, p.Sync.Local, p.Sync.Remote); err != nil {
+	if err = checkOverlap(p.state, p.dir, p.Sync.Local, p.Sync.Remote, p.ignored); err != nil {
 		return err
 	}
 	p.approved.IDs, err = p.identify(true)
 	if err != nil {
 		return err
 	}
-	if boundary.Scan(p.Sync.Local, p.paths, p.Filters.Exclude) != nil {
-		return errBoundary
-	}
+
 	registered, err := p.registered()
 	if err != nil {
 		return err
@@ -188,6 +186,14 @@ func (c client) run(ctx context.Context, p *profile, opt options, rep *report) e
 				s.last = checkpoint{}
 			}
 		}
+	}
+	if registered {
+		if err := p.loadProtection(owners); err != nil {
+			return err
+		}
+	}
+	if err := p.inspectTree(owners, registered && !opt.dry, false); err != nil {
+		return err
 	}
 	var result error
 	err = space.WithBisyncLock(ctx, p.Sync.AuthURL, c.transport, func(held context.Context) error {
@@ -228,7 +234,16 @@ func (c client) run(ctx context.Context, p *profile, opt options, rep *report) e
 			result = errBoundary
 			return result
 		}
-		drive := cloudDrive(managedTransport{c.transport, stop, p}, pinned, cache)
+		// Check the same frozen roots and marker paths at the last reversible
+		// point, including the distinct SMH confirm after an object PUT.
+		checks := cloudDrive(c.transport, pinned, "")
+		beforeWrite := func(ctx context.Context) error {
+			if err := p.checkLocal(true); err != nil {
+				return err
+			}
+			return p.checkRemote(ctx, checks)
+		}
+		drive := cloudDrive(managedTransport{c.transport, stop, beforeWrite}, pinned, cache)
 		result = c.sync(round, p, drive, key, registered, stages, rep)
 		if held.Err() != nil {
 			result = errNetwork
@@ -246,15 +261,15 @@ func (c client) run(ctx context.Context, p *profile, opt options, rep *report) e
 // Preserve the cause across DAV and crypt. A failed ciphertext download
 // during the marker check is otherwise indistinguishable from a bad key.
 type managedTransport struct {
-	base http.RoundTripper
-	stop context.CancelCauseFunc
-	p    *profile
+	base        http.RoundTripper
+	stop        context.CancelCauseFunc
+	beforeWrite func(context.Context) error
 }
 
 func (t managedTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 	if r.Method != "GET" && r.Method != "HEAD" {
 		// In particular, recheck before confirming an in-flight upload.
-		if err := t.p.checkLocal(true); err != nil {
+		if err := t.beforeWrite(r.Context()); err != nil {
 			t.stop(err)
 			if r.Body != nil {
 				r.Body.Close()
@@ -297,7 +312,8 @@ func authFailure(err error) error {
 }
 
 func (c client) sync(ctx context.Context, p *profile, drive space.Drive, key string, registered bool, stages []*stage, rep *report) error {
-	if err := p.checkRemote(ctx, drive, stages); err != nil {
+	p.markers = []string{p.remote(0) + "/" + marker}
+	if err := p.checkRemote(ctx, drive); err != nil {
 		return err
 	}
 	opt := stages[0].opt
@@ -311,6 +327,15 @@ func (c client) sync(ctx context.Context, p *profile, drive space.Drive, key str
 		}
 		s.failed = s.inspect(ctx, c.load)
 		rep.Phases[s.i].Plan = s.plan
+		if s.i != 0 {
+			name := s.remote[marker].CipherPath
+			if name == "" {
+				name = s.last.Files[marker].CipherPath
+			}
+			if name != "" {
+				p.markers = append(p.markers, p.remote(s.i)+"/"+name)
+			}
+		}
 		for _, r := range s.local {
 			s.owners[r.LocalID] = s.i
 		}
@@ -364,11 +389,11 @@ func (c client) sync(ctx context.Context, p *profile, drive space.Drive, key str
 		if err := p.checkLocal(true); err != nil {
 			return err
 		}
-		if boundary.Scan(p.Sync.Local, p.paths, p.Filters.Exclude) != nil {
-			return errBoundary
-		}
 
-		if err := p.checkRemote(ctx, drive, stages); err != nil {
+		if err := p.checkRemote(ctx, drive); err != nil {
+			return err
+		}
+		if err := p.inspectTree(s.owners, !opt.dry, false); err != nil {
 			return err
 		}
 		status := &rep.Phases[s.i]
@@ -394,11 +419,14 @@ func (c client) sync(ctx context.Context, p *profile, drive space.Drive, key str
 	if err := p.checkLocal(true); err != nil {
 		return err
 	}
-	if err := p.checkRemote(ctx, drive, stages); err != nil {
+	if err := p.checkRemote(ctx, drive); err != nil {
 		return err
 	}
 	if partial {
 		return errPartial
+	}
+	if !opt.dry {
+		return p.inspectTree(stages[0].owners, true, true)
 	}
 	return nil
 }

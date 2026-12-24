@@ -24,7 +24,7 @@ func TestManagedRelocation(t *testing.T) {
 	if err := bisync(t.Context(), []string{"--resync", parent, "Other", f.url}, f.cloud); err != errOverlap {
 		t.Fatalf("relocated child: %v", err)
 	}
-	if err := rejectOverlap(filepath.Join(f.home, "sjtu-pan-authd", "managed"), "", t.TempDir(), "Other"); err != nil {
+	if err := checkOverlap(filepath.Join(f.home, "sjtu-pan-authd", "managed"), "", t.TempDir(), "Other", nil); err != nil {
 		t.Fatal(err)
 	}
 }

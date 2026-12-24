@@ -133,9 +133,13 @@ func (s *stage) bridge(ctx context.Context, write bool, fn func(string) error) e
 		// Only forward ordinary uploads from files inspected as ordinary.
 		// A numbered conflict rename keeps its file ID. A new edit arriving
 		// after preflight can safely wait for the next round.
-		if s.i == 0 && r.Method == "PUT" {
+		if s.i == 0 && (r.Method == "PUT" || r.Method == "MKCOL") {
 			rel := strings.TrimPrefix(path.Clean(r.URL.Path), s.p.remote(0)+"/")
-			id, err := boundary.FileID(filepath.Join(s.p.local(0), filepath.FromSlash(rel)))
+			identify := boundary.FileID
+			if r.Method == "MKCOL" {
+				identify = boundary.Identity
+			}
+			id, err := identify(filepath.Join(s.p.local(0), filepath.FromSlash(rel)))
 			owner, known := s.owners[id]
 			if err != nil || !known || owner != 0 {
 				s.stop(errBoundary)
@@ -258,10 +262,11 @@ func (s *stage) execute(ctx context.Context) error {
 		}
 		for _, e := range entries {
 			if strings.HasSuffix(e.Name(), ".lck") {
-				return
+				continue
 			}
+			os.RemoveAll(filepath.Join(work, e.Name()))
 		}
-		os.RemoveAll(work)
+		os.Remove(work)
 	}()
 	if !s.opt.resync {
 		for name, b := range s.last.Listings {
@@ -374,7 +379,7 @@ func (p *profile) checkLocal(markers bool) error {
 	return nil
 }
 
-func (p *profile) checkRemote(ctx context.Context, d space.Drive, stages []*stage) error {
+func (p *profile) checkRemote(ctx context.Context, d space.Drive) error {
 	var ids []string
 	for i := 0; i <= len(p.paths); i++ {
 		root := p.remote(i)
@@ -392,18 +397,8 @@ func (p *profile) checkRemote(ctx context.Context, d space.Drive, stages []*stag
 	} else if !slices.Equal(p.approved.RemoteIDs, ids) {
 		return errBoundary
 	}
-	for _, s := range stages {
-		name := marker
-		if s.i != 0 {
-			name = s.remote[marker].CipherPath
-			if name == "" {
-				name = s.last.Files[marker].CipherPath
-			}
-			if name == "" {
-				continue
-			} // First enrollment needs the crypt inventory.
-		}
-		e, err := d.Stat(ctx, p.remote(s.i)+"/"+name)
+	for _, name := range p.markers {
+		e, err := d.Stat(ctx, name)
 		if err != nil && !errors.Is(err, os.ErrNotExist) {
 			return driveError(err)
 		}

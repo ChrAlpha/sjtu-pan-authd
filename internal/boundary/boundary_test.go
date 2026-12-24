@@ -53,11 +53,11 @@ func TestScan(t *testing.T) {
 	for _, path := range []string{"Recovery", "folder/cafe\u0301", "PCDoc/new", "Rime"} {
 		mkdir(t, root, path)
 	}
-	if err := Scan(root, []string{"Recovery", "folder/cafe\u0301"}, nil); err != nil {
+	if err := Walk(root, []string{"Recovery", "folder/cafe\u0301"}, nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	for _, path := range []string{"recovery", "folder/café", "missing"} {
-		if err := Scan(root, []string{path}, nil); err == nil {
+		if err := Walk(root, []string{path}, nil, nil); err == nil {
 			t.Errorf("accepted absent or alias path %q", path)
 		}
 	}
@@ -73,10 +73,10 @@ func TestScan(t *testing.T) {
 	if err := os.Link(file, filepath.Join(history, "copy")); err != nil {
 		t.Fatal(err)
 	}
-	if err := Scan(root, nil, []string{"Recovery-previous-*"}); err != nil {
+	if err := Walk(root, nil, []string{"Recovery-previous-*"}, nil); err != nil {
 		t.Fatal("scanned history:", err)
 	}
-	if err := Scan(root, nil, nil); err == nil {
+	if err := Walk(root, nil, nil, nil); err == nil {
 		t.Fatal("linked file went unnoticed")
 	}
 	if _, err := FileID(file); err == nil {
@@ -85,7 +85,7 @@ func TestScan(t *testing.T) {
 	if err := os.Link(file, filepath.Join(root, "PCDoc", "copy")); err != nil {
 		t.Fatal(err)
 	}
-	if err := Scan(root, nil, []string{"Recovery-previous-*"}); err == nil {
+	if err := Walk(root, nil, []string{"Recovery-previous-*"}, nil); err == nil {
 		t.Fatal("link crossing the boundary went unnoticed")
 	}
 }
@@ -107,7 +107,7 @@ func TestRejectDirectoryAlias(t *testing.T) {
 			t.Fatal("accepted directory alias")
 		}
 	}
-	if err := Scan(root, []string{"Recovery"}, nil); err == nil {
+	if err := Walk(root, []string{"Recovery"}, nil, nil); err == nil {
 		t.Fatal("alias inside the tree went unnoticed")
 	}
 }

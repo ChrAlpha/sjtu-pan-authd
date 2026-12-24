@@ -75,11 +75,11 @@ func bisync(ctx context.Context, args []string, transport http.RoundTripper) err
 	if inside {
 		return errors.New("LOCAL_DIR must not contain the sjtu-pan-authd configuration directory")
 	}
-	if err := rejectOverlap(filepath.Join(stateDir, "managed"), "", localDir, remote); err != nil {
+	if err := checkOverlap(filepath.Join(stateDir, "managed"), "", localDir, remote, nil); err != nil {
 		return err
 	}
 	return space.WithBisyncLock(ctx, base, transport, func(ctx context.Context) error {
-		if err := rejectOverlap(filepath.Join(stateDir, "managed"), "", localDir, remote); err != nil {
+		if err := checkOverlap(filepath.Join(stateDir, "managed"), "", localDir, remote, nil); err != nil {
 			return err
 		}
 		source := space.Remote(base, transport)

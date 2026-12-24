@@ -45,6 +45,8 @@ type profile struct {
 	debounce, poll   time.Duration
 	paths            []string
 	rules            string
+	protected        map[string]int
+	markers          []string
 	approved         mapping
 }
 
@@ -286,7 +288,7 @@ func readJSON(file string, v any) error {
 
 // The registry is independent of the TOML. Losing a configuration must not
 // re-enable the positional command on a managed tree, parent or alias.
-func rejectOverlap(state, except, local, remote string) error {
+func checkOverlap(state, except, local, remote string, ignore func(string) bool) error {
 	roots := filepath.Join(state, "roots")
 	entries, err := os.ReadDir(roots)
 	if errors.Is(err, fs.ErrNotExist) {
@@ -343,6 +345,9 @@ func rejectOverlap(state, except, local, remote string) error {
 			return errBoundary
 		}
 		if d.IsDir() {
+			if ignore != nil && name != abs && filepath.Dir(name) == abs && ignore(d.Name()) {
+				return filepath.SkipDir
+			}
 			return check(name)
 		}
 		return nil
@@ -372,11 +377,19 @@ func (p *profile) registered() (bool, error) {
 }
 
 func (p *profile) enroll() error {
-	if os.MkdirAll(p.dir, 0700) != nil {
+	if os.MkdirAll(filepath.Dir(p.dir), 0700) != nil {
 		return errState
 	}
-	if err := saveJSON(filepath.Join(p.dir, "mapping.json"), p.approved); err != nil {
-		return err
+	tmp, err := os.MkdirTemp(p.state, "enroll-")
+	if err != nil {
+		return errState
 	}
-	return writeAtomic(filepath.Join(p.dir, "filters"), []byte(p.rules))
+	defer os.RemoveAll(tmp)
+	if saveJSON(filepath.Join(tmp, "mapping.json"), p.approved) != nil ||
+		saveProtection(tmp, p.protected) != nil ||
+		writeAtomic(filepath.Join(tmp, "filters"), []byte(p.rules)) != nil ||
+		os.Rename(tmp, p.dir) != nil {
+		return errState
+	}
+	return nil
 }

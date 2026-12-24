@@ -469,3 +469,48 @@ func TestManagedReplacementDuringUpload(t *testing.T) {
 		t.Fatal("continued after replacement")
 	}
 }
+
+func TestManagedLinkedState(t *testing.T) {
+	f := newFixture(t, "Recovery")
+	p := f.profile()
+	if err := os.MkdirAll(filepath.Dir(p.state), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(f.root, p.state); err != nil {
+		t.Skipf("directory links unavailable: %v", err)
+	}
+	before := treeContents(t, f.root)
+	if err := f.run(options{dry: true}); err != errBoundary {
+		t.Fatalf("state alias was accepted: %v", err)
+	}
+	if !maps.Equal(before, treeContents(t, f.root)) || f.cloud.issued != 0 {
+		t.Fatal("accessed tree before validating state")
+	}
+}
+
+func TestManagedNested(t *testing.T) {
+	f := newFixture(t, "Recovery", "Archive")
+	f.config = strings.Replace(f.config, "path = 'Archive'", "path = 'Shared/Archive'", 1)
+	put(t, f.home, "sync.toml", f.config)
+	put(t, f.root, "Shared/ordinary", "public")
+	if err := os.Rename(filepath.Join(f.root, "Archive"), filepath.Join(f.root, "Shared", "Archive")); err != nil {
+		t.Fatal(err)
+	}
+	for name, data := range maps.Clone(f.cloud.files) {
+		if strings.HasPrefix(name, "Sync/Archive/") {
+			f.cloud.files[strings.Replace(name, "Sync/Archive/", "Sync/Shared/Archive/", 1)] = data
+			delete(f.cloud.files, name)
+		}
+	}
+	f.must(options{resync: true})
+	put(t, f.root, "Shared/Archive/nested/other", "sensitive-Archive")
+	f.must(options{})
+	if string(f.cloud.files["Sync/Shared/ordinary"]) != "public" {
+		t.Fatal("ordinary sibling was skipped")
+	}
+	for name, data := range f.cloud.files {
+		if strings.Contains(name, "/nested/") || bytes.Contains(data, []byte("sensitive-Archive")) {
+			t.Fatal("protected nested content leaked")
+		}
+	}
+}

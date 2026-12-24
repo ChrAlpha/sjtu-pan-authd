@@ -79,7 +79,7 @@ func (c client) attempt(ctx context.Context, file string, opt options, backoff t
 	}
 	if err != nil {
 		// If the configuration is gone, only update an existing status file.
-		if !opt.dry && readJSON(p.statusFile(), &rep) == nil {
+		if !opt.dry && err == errConfig && readJSON(p.statusFile(), &rep) == nil {
 			rep.Attempt, rep.Result, rep.Retry = time.Now(), err.Error(), nil
 			saveJSON(p.statusFile(), rep)
 		}
@@ -201,7 +201,17 @@ func (c client) run(ctx context.Context, p *profile, opt options, rep *report) e
 			}
 			return next, e
 		}
-		drive := cloudDrive(managedTransport{c.transport, stop, p}, pinned, md5Dir(tok))
+		cache := md5Dir(tok)
+		info, e := os.Stat(p.Sync.Local)
+		if e != nil || cache == "" {
+			result = errBoundary
+			return result
+		}
+		if inside, e := containsDir(p.Sync.Local, info, cache); e != nil || inside {
+			result = errBoundary
+			return result
+		}
+		drive := cloudDrive(managedTransport{c.transport, stop, p}, pinned, cache)
 		result = c.sync(round, p, drive, key, registered, stages, rep)
 		if held.Err() != nil {
 			result = errNetwork

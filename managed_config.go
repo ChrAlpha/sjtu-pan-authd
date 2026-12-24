@@ -194,6 +194,8 @@ func (p *profile) remote(i int) string {
 	return "/" + p.Sync.Remote + "/" + p.paths[i-1]
 }
 
+func (p *profile) backupDir(i int) string { return filepath.Join(p.dir, fmt.Sprintf("backups-%d", i)) }
+
 func (p *profile) outside() error {
 	root := p.Sync.Local
 	info, err := os.Stat(root)
@@ -204,7 +206,11 @@ func (p *profile) outside() error {
 	if err != nil {
 		return errConfig
 	}
-	files := []string{p.file, filepath.Dir(p.state), filepath.Join(cache, "sjtu-pan-authd"), os.TempDir()}
+	// A child directory can itself be a link even when its parent is safe.
+	files := []string{p.file, filepath.Dir(p.state), p.state, p.dir, filepath.Join(cache, "sjtu-pan-authd", "md5"), os.TempDir()}
+	for i := 0; i <= len(p.paths); i++ {
+		files = append(files, p.backupDir(i))
+	}
 	for _, v := range p.Encrypted {
 		if file := credential.Path(v.Credential); file != "" {
 			files = append(files, file)

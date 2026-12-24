@@ -234,7 +234,7 @@ func (s *stage) execute(ctx context.Context) error {
 		if s.i == 0 {
 			target = ":webdav:" + s.p.Sync.Remote
 		}
-		backups := filepath.Join(s.p.dir, fmt.Sprintf("backups-%d", s.i))
+		backups := s.p.backupDir(s.i)
 		if s.opt.resync && !s.opt.dry && os.MkdirAll(backups, 0700) != nil {
 			return errState
 		}

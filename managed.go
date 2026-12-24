@@ -46,6 +46,7 @@ type phaseStatus struct {
 
 type report struct {
 	Attempt time.Time     `json:"last_attempt"`
+	Partial bool          `json:"partial,omitempty"`
 	Result  string        `json:"result"`
 	Retry   *time.Time    `json:"next_retry,omitempty"`
 	Phases  []phaseStatus `json:"stages"`
@@ -96,7 +97,7 @@ func (c client) attempt(ctx context.Context, file string, opt options, backoff t
 	}
 	defer unlock()
 	readJSON(p.statusFile(), &rep)
-	rep.Attempt, rep.Retry, rep.Result = time.Now(), nil, "running"
+	rep.Attempt, rep.Retry, rep.Result, rep.Partial = time.Now(), nil, "running", false
 	if len(rep.Phases) != 1+len(p.paths) {
 		rep.Phases = make([]phaseStatus, 1+len(p.paths))
 	}
@@ -112,7 +113,16 @@ func (c client) attempt(ctx context.Context, file string, opt options, backoff t
 	var delay time.Duration
 	if err != nil {
 		rep.Result = err.Error()
+		for _, stage := range rep.Phases {
+			if stage.Result == "ok" {
+				rep.Partial = true
+				break
+			}
+		}
 		delay = -1
+		if err == errPartial {
+			delay = 0
+		}
 		if backoff > 0 && (err == errBusy || err == errNetwork || err == errTransfer || err == errVerify) {
 			delay = backoff
 			retry := time.Now().Add(delay)
@@ -134,7 +144,7 @@ func (c client) run(ctx context.Context, p *profile, opt options, rep *report) e
 	if err = rejectOverlap(p.state, p.dir, p.Sync.Local, p.Sync.Remote); err != nil {
 		return err
 	}
-	p.approved.IDs, err = p.identify()
+	p.approved.IDs, err = p.identify(true)
 	if err != nil {
 		return err
 	}
@@ -178,21 +188,58 @@ func (c client) run(ctx context.Context, p *profile, opt options, rep *report) e
 			result = errBoundary
 			return result
 		}
+		round, stop := context.WithCancelCause(held)
+		defer stop(nil)
 		pinned := func(ctx context.Context, rejected string) (space.Token, error) {
 			next, e := source(ctx, rejected)
+			if e != nil {
+				stop(authFailure(e))
+			}
 			if e == nil && spaceKey(next) != key {
+				stop(errBoundary)
 				return space.Token{}, os.ErrPermission
 			}
 			return next, e
 		}
-		drive := cloudDrive(c.transport, pinned, md5Dir(tok))
-		result = c.sync(held, p, drive, key, registered, stages, rep)
+		drive := cloudDrive(managedTransport{c.transport, stop, p}, pinned, md5Dir(tok))
+		result = c.sync(round, p, drive, key, registered, stages, rep)
+		if held.Err() != nil {
+			result = errNetwork
+		} else if cause := context.Cause(round); cause != nil {
+			result = cause
+		}
 		return result
 	})
 	if err != nil && err != result {
 		return authFailure(err)
 	}
 	return result
+}
+
+// Preserve the cause across DAV and crypt. A failed ciphertext download
+// during the marker check is otherwise indistinguishable from a bad key.
+type managedTransport struct {
+	base http.RoundTripper
+	stop context.CancelCauseFunc
+	p    *profile
+}
+
+func (t managedTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	if r.Method != "GET" && r.Method != "HEAD" {
+		// In particular, recheck before confirming an in-flight upload.
+		if err := t.p.checkLocal(); err != nil {
+			t.stop(err)
+			if r.Body != nil {
+				r.Body.Close()
+			}
+			return nil, err
+		}
+	}
+	resp, err := t.base.RoundTrip(r)
+	if r.Context().Err() == nil && (err != nil || resp.StatusCode >= 500 || resp.StatusCode == 429) {
+		t.stop(errNetwork)
+	}
+	return resp, err
 }
 
 func authFailure(err error) error {
@@ -217,7 +264,7 @@ func (c client) sync(ctx context.Context, p *profile, drive space.Drive, key str
 		s := stages[n%len(stages)]
 		s.drive = drive
 		if ctx.Err() != nil {
-			return errNetwork
+			return context.Cause(ctx)
 		}
 		s.failed = s.inspect(ctx, c.load)
 		rep.Phases[s.i].Plan = s.plan
@@ -238,9 +285,32 @@ func (c client) sync(ctx context.Context, p *profile, drive space.Drive, key str
 			return err
 		}
 	}
+	if !opt.dry {
+		// Cancel a blocked transfer even if no further DAV request arrives.
+		monitored, cancel := context.WithCancelCause(ctx)
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			ticker := time.NewTicker(250 * time.Millisecond)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-monitored.Done():
+					return
+				case <-ticker.C:
+					if e := p.checkLocal(); e != nil {
+						cancel(e)
+						return
+					}
+				}
+			}
+		}()
+		defer func() { cancel(nil); <-done }()
+		ctx = monitored
+	}
 	for _, s := range stages {
 		if ctx.Err() != nil {
-			return errNetwork
+			return context.Cause(ctx)
 		}
 		if s.failed != nil {
 			continue
@@ -251,6 +321,9 @@ func (c client) sync(ctx context.Context, p *profile, drive space.Drive, key str
 		if boundary.Scan(p.Sync.Local, p.paths, p.Filters.Exclude) != nil {
 			return errBoundary
 		}
+		if _, err := p.identify(true); err != nil {
+			return err
+		}
 		if err := p.checkRemote(ctx, drive); err != nil {
 			return err
 		}
@@ -258,7 +331,7 @@ func (c client) sync(ctx context.Context, p *profile, drive space.Drive, key str
 		if err := s.execute(ctx); err != nil {
 			status.Result = err.Error()
 			if ctx.Err() != nil {
-				return errNetwork
+				return context.Cause(ctx)
 			}
 			if s.i > 0 && (err == errCrypt || err == errVerify) {
 				partial = true
@@ -293,9 +366,11 @@ func watchOrStatus(ctx context.Context, command, file string, t http.RoundTrippe
 		return json.NewEncoder(os.Stdout).Encode(rep)
 	}
 	if err := p.read(); err != nil {
+		notify(ctx)
 		return err
 	}
 	if err := p.outside(); err != nil {
+		notify(ctx)
 		return err
 	}
 	if os.MkdirAll(p.state, 0700) != nil {

@@ -381,10 +381,12 @@ func relPath(p string) (string, error) {
 }
 
 type item struct {
-	Name             string      `json:"name"`
-	Type             string      `json:"type"`
-	Size             json.Number `json:"size"`
-	ModificationTime time.Time   `json:"modificationTime"`
+	Name             string          `json:"name"`
+	Type             string          `json:"type"`
+	Size             json.Number     `json:"size"`
+	ModificationTime time.Time       `json:"modificationTime"`
+	Inode            json.RawMessage `json:"inode"`
+	CreationTime     json.RawMessage `json:"creationTime"`
 	// CRC64 is a decimal string or number when present. Anything else only
 	// leaves the MD5 unknown.
 	CRC64 json.RawMessage `json:"crc64"`
@@ -392,6 +394,9 @@ type item struct {
 
 func (it item) entry(cache md5Cache) (space.Entry, error) {
 	e := space.Entry{Name: it.Name, Dir: it.Type == "dir", Modified: it.ModificationTime}
+	if e.Dir && (len(it.Inode) > 0 || len(it.CreationTime) > 0) {
+		e.DirectoryID = string(it.Inode) + "/" + string(it.CreationTime)
+	}
 	if it.Size != "" {
 		size, err := it.Size.Int64()
 		if err != nil {

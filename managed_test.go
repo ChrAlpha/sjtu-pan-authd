@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/ChrAlpha/sjtu-pan-authd/internal/auth"
 	"github.com/ChrAlpha/sjtu-pan-authd/internal/credential"
@@ -336,5 +337,135 @@ func TestManagedTraffic(t *testing.T) {
 		if run == "missingCRC" && f.cloud.stats[""].Downloads == 0 {
 			t.Fatal("checksum fallback skipped")
 		}
+	}
+}
+
+func TestManagedPolicy(t *testing.T) {
+	home := t.TempDir()
+	setClientHome(t, home)
+	root := t.TempDir()
+	for _, invalid := range []string{"../file", "/abs", "R*", "sub/..", "C:/escape", "R?", "R[0]", "R{1,2}", "Recovery-previous-1", "rEcOvErY", "Recovery/inside", "Café", "outer"} {
+		config := fmt.Sprintf("[sync]\nlocal='%s'\nremote='Sync'\n", root)
+		for i, rel := range []string{"Recovery", "Cafe\u0301", "outer/path", invalid} {
+			config += fmt.Sprintf("[[encrypted]]\npath='%s'\ncredential='ref%d'\n", rel, i)
+		}
+		put(t, home, "sync.toml", config)
+		p, _ := profileAt(filepath.Join(home, "sync.toml"))
+		if p.read() != errConfig {
+			t.Fatalf("accepted %q", invalid)
+		}
+	}
+}
+
+func TestManagedMoves(t *testing.T) {
+	f := newFixture(t, "Recovery")
+	f.must(options{resync: true})
+	prior := maps.Clone(f.cloud.files)
+	src := filepath.Join(f.root, "Recovery", "nested", "private.txt")
+	dest := filepath.Join(f.root, "outside")
+	if err := os.Link(src, dest); err != nil {
+		t.Fatal(err)
+	}
+	if f.run(options{dry: true}) != errBoundary {
+		t.Fatal("hard link crossed boundary")
+	}
+	if err := os.Remove(dest); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(src, dest); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.run(options{maxDelete: 100}); err != errBoundary {
+		t.Fatalf("authorized deletion allowed a move: %v", err)
+	}
+	if !maps.EqualFunc(prior, f.cloud.files, bytes.Equal) {
+		t.Fatal("leaked moved data")
+	}
+	if err := os.Rename(dest, src); err != nil {
+		t.Fatal(err)
+	}
+	put(t, f.root, "copied", get(t, f.root, "Recovery/nested/private.txt"))
+	f.must(options{})
+	if string(f.cloud.files["Sync/copied"]) != "sensitive-Recovery" {
+		t.Fatal("explicit ordinary copy not uploaded")
+	}
+}
+
+func TestManagedIsolation(t *testing.T) {
+	f := newFixture(t, "Recovery")
+	t.Setenv("RCLONE_DELETE_EXCLUDED", "true")
+	t.Setenv("RCLONE_FORCE", "true")
+	t.Setenv("RCLONE_CONFIG_VAULT_TYPE", "local")
+	f.must(options{resync: true})
+	p := f.profile()
+	if err := filepath.WalkDir(filepath.Join(p.dir, "backups-0"), func(name string, d os.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return err
+		}
+		if bytes.Contains([]byte(get(t, filepath.Dir(name), d.Name())), []byte("sensitive-Recovery")) {
+			t.Fatal("protected bytes in ordinary backup")
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	original := treeContents(t, p.dir)
+	put(t, f.root, "before", "pending")
+	f.must(options{dry: true})
+	if !maps.Equal(original, treeContents(t, p.dir)) {
+		t.Fatal("preview touched published state")
+	}
+	var cp checkpoint
+	if err := readJSON(filepath.Join(p.dir, "stage-1.json"), &cp); err != nil {
+		t.Fatal(err)
+	}
+	object := "Sync/Recovery/" + cp.Files["nested/private.txt"].CipherPath
+	damaged := bytes.Clone(f.cloud.files[object])
+	damaged[len(damaged)-1] ^= 1
+	f.cloud.files[object] = damaged
+	if err := f.run(options{}); err != errPartial {
+		t.Fatal(err)
+	}
+	if get(t, p.dir, "stage-1.json") != original["stage-1.json"] || !bytes.Equal(damaged, f.cloud.files[object]) {
+		t.Fatal("corruption blessed or overwritten")
+	}
+	if string(f.cloud.files["Sync/before"]) != "pending" {
+		t.Fatal("safe stage blocked")
+	}
+}
+
+func TestManagedReplacementDuringUpload(t *testing.T) {
+	f := newFixture(t, "Recovery")
+	f.must(options{resync: true})
+	put(t, f.root, "upload", "new")
+	put(t, f.root, "Recovery/new", "new")
+	stall := &stalledUpload{testCloud: f.cloud, started: make(chan struct{}), stopped: make(chan struct{})}
+	f.c.transport = stall
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { err, _ := f.c.attempt(ctx, f.file, options{}, 0); done <- err }()
+	select {
+	case <-stall.started:
+	case err := <-done:
+		t.Fatalf("upload did not start: %v", err)
+	case <-ctx.Done():
+		t.Fatal("upload did not start")
+	}
+	src := filepath.Join(f.root, "Recovery")
+	if err := os.Rename(src, src+"-moved"); err != nil {
+		t.Fatal(err)
+	}
+	put(t, src, marker, "replacement")
+	select {
+	case <-stall.stopped:
+	case <-ctx.Done():
+		t.Fatal("upload survived directory replacement")
+	}
+	if err := <-done; err != errBoundary {
+		t.Fatalf("replacement: %v", err)
+	}
+	if _, ok := f.cloud.files["Sync/upload"]; ok || f.cloud.stats["Recovery"].Uploads != 0 {
+		t.Fatal("continued after replacement")
 	}
 }

@@ -118,7 +118,7 @@ func (s *stage) bridge(ctx context.Context, write bool, fn func(string) error) e
 				return
 			}
 		}
-		if !read {
+		if !read || r.Method == "GET" {
 			if err := s.p.checkLocal(); err != nil {
 				w.WriteHeader(http.StatusForbidden)
 				return
@@ -144,9 +144,12 @@ func (s *stage) inspect(ctx context.Context, load func(context.Context, string) 
 	if !s.opt.resync && s.opt.maxDelete == 0 {
 		for name := range s.last.Files {
 			if _, ok := s.local[name]; !ok {
-				return errDelete
+				s.plan.Delete++
 			}
 		}
+	}
+	if s.plan.Delete > 0 && !s.opt.dry {
+		return errDelete
 	}
 	if s.i == 0 {
 		s.remote, err = s.plainFiles(ctx)
@@ -167,7 +170,8 @@ func (s *stage) inspect(ctx context.Context, load func(context.Context, string) 
 		}
 		if !s.opt.resync && s.opt.maxDelete == 0 {
 			for _, old := range s.last.Files {
-				if _, ok := raw[old.CipherPath]; !ok {
+				if _, ok := raw[old.CipherPath]; !ok && !s.opt.dry {
+					s.plan.Delete++
 					return errDelete
 				}
 			}
@@ -204,7 +208,20 @@ func (s *stage) execute(ctx context.Context) error {
 	if err != nil {
 		return errState
 	}
-	defer os.RemoveAll(work)
+	defer func() {
+		// A killed child can leave its private rclone lock. Keep interrupted
+		// work for inspection, never remove a stranded lock to force a retry.
+		entries, err := os.ReadDir(work)
+		if err != nil {
+			return
+		}
+		for _, e := range entries {
+			if strings.HasSuffix(e.Name(), ".lck") {
+				return
+			}
+		}
+		os.RemoveAll(work)
+	}()
 	if !s.opt.resync {
 		for name, b := range s.last.Listings {
 			if filepath.Base(name) != name || os.WriteFile(filepath.Join(work, name), b, 0600) != nil {
@@ -217,7 +234,11 @@ func (s *stage) execute(ctx context.Context) error {
 		if s.i == 0 {
 			target = ":webdav:" + s.p.Sync.Remote
 		}
-		args, err := s.opt.bisyncArgs(s.p.local(s.i), target, work, s.p.dir)
+		backups := filepath.Join(s.p.dir, fmt.Sprintf("backups-%d", s.i))
+		if s.opt.resync && !s.opt.dry && os.MkdirAll(backups, 0700) != nil {
+			return errState
+		}
+		args, err := s.opt.bisyncArgs(s.p.local(s.i), target, work, backups)
 		if err != nil {
 			return errState
 		}
@@ -293,7 +314,7 @@ func sameBaseline(a, b inventory) bool {
 }
 
 func (p *profile) checkLocal() error {
-	ids, err := p.identify()
+	ids, err := p.identify(false)
 	if err != nil {
 		return err
 	}
@@ -313,15 +334,22 @@ func (p *profile) checkLocal() error {
 }
 
 func (p *profile) checkRemote(ctx context.Context, d space.Drive) error {
+	var ids []string
 	for i := 0; i <= len(p.paths); i++ {
 		root := p.remote(i)
 		e, err := d.Stat(ctx, root)
 		if err != nil {
 			return driveError(err)
 		}
+		ids = append(ids, e.DirectoryID)
 		if !e.Dir {
 			return errBoundary
 		}
+	}
+	if p.approved.RemoteIDs == nil {
+		p.approved.RemoteIDs = ids
+	} else if !slices.Equal(p.approved.RemoteIDs, ids) {
+		return errBoundary
 	}
 	e, err := d.Stat(ctx, p.remote(0)+"/"+marker)
 	if err != nil && !errors.Is(err, os.ErrNotExist) {

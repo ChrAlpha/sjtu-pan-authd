@@ -21,11 +21,12 @@ type Token struct {
 type Source func(ctx context.Context, rejected string) (Token, error)
 
 type Entry struct {
-	Name     string
-	Dir      bool
-	Size     int64
-	Modified time.Time
-	MD5      string // lowercase hex of a file's content when known
+	Name        string
+	Dir         bool
+	Size        int64
+	Modified    time.Time
+	DirectoryID string // stable directory metadata, if supplied by the provider
+	MD5         string // lowercase hex of a file's content when known
 }
 
 // Drive operates on absolute, decoded slash paths in a single personal space.

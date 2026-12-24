@@ -51,7 +51,8 @@ type profile struct {
 type mapping struct {
 	Local, Remote, Space, Policy string
 	// Physical IDs are ordered like the stages, with the ordinary root first.
-	IDs []string
+	IDs       []string
+	RemoteIDs []string
 }
 
 func digest(data []byte) string { return fmt.Sprintf("%x", sha256.Sum256(data)) }
@@ -115,6 +116,7 @@ func (p *profile) read() error {
 		}
 	}
 	// Always protect historical ciphertext, including before first enrollment.
+	requestedRules := fingerprint(p.Filters)
 	found := false
 	for _, x := range p.Filters.Exclude {
 		prefix := strings.TrimSuffix(x, "*")
@@ -128,8 +130,10 @@ func (p *profile) read() error {
 	if !found {
 		p.Filters.Exclude = append(p.Filters.Exclude, history)
 	}
+	refs := map[string]bool{}
+	recovery := false
 	for _, v := range p.Encrypted {
-		if !literal(v.Path) || !credential.Valid(v.Credential) || overlap(v.Path, marker) || p.excluded(v.Path) {
+		if !literal(v.Path) || refs[v.Credential] || !credential.Valid(v.Credential) || overlap(v.Path, marker) || p.excluded(v.Path) {
 			return errConfig
 		}
 		for _, prev := range p.paths {
@@ -137,12 +141,21 @@ func (p *profile) read() error {
 				return errConfig
 			}
 		}
+		refs[v.Credential] = true
+		if boundary.Key(v.Path) == "recovery" {
+			recovery = true
+		} else if overlap(v.Path, "Recovery") {
+			return errConfig
+		}
 		p.paths = append(p.paths, v.Path)
+	}
+	if !recovery {
+		p.Filters.Exclude = append(p.Filters.Exclude, "Recovery")
 	}
 	for _, pattern := range append(append([]string{}, p.paths...), p.Filters.Exclude...) {
 		p.rules += "- /" + pattern + "/**\n- /" + pattern + "\n"
 	}
-	p.approved = mapping{Local: s.Local, Remote: s.Remote, Policy: fingerprint([]any{s.AuthURL, p.Encrypted, p.Filters, p.rules})}
+	p.approved = mapping{Local: s.Local, Remote: s.Remote, Policy: fingerprint([]any{s.AuthURL, p.Encrypted, requestedRules, p.rules})}
 	return nil
 }
 
@@ -208,7 +221,7 @@ func (p *profile) outside() error {
 	return nil
 }
 
-func (p *profile) identify() ([]string, error) {
+func (p *profile) identify(markers bool) ([]string, error) {
 	var ids []string
 	for i := 0; i <= len(p.paths); i++ {
 		dir := p.local(i)
@@ -216,8 +229,10 @@ func (p *profile) identify() ([]string, error) {
 		if err != nil {
 			return nil, errBoundary
 		}
-		if _, err := boundary.FileID(filepath.Join(dir, marker)); err != nil {
-			return nil, errMarker
+		if markers {
+			if _, err := boundary.FileID(filepath.Join(dir, marker)); err != nil {
+				return nil, errMarker
+			}
 		}
 		ids = append(ids, id)
 	}
@@ -315,8 +330,9 @@ func (p *profile) registered() (bool, error) {
 	}
 	if p.approved.Space == "" {
 		p.approved.Space = m.Space
+		p.approved.RemoteIDs = m.RemoteIDs
 	}
-	if m.Space == "" || fingerprint(m) != fingerprint(p.approved) {
+	if m.Space == "" || len(m.RemoteIDs) != len(m.IDs) || fingerprint(m) != fingerprint(p.approved) {
 		return false, errBoundary
 	}
 	return true, nil

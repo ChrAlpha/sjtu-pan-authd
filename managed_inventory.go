@@ -112,6 +112,9 @@ func (s *stage) remoteEntries(ctx context.Context) (map[string]space.Entry, erro
 				continue
 			}
 			if item.Dir {
+				if s.i != 0 {
+					files[rel] = item
+				}
 				if err := walk(rel); err != nil {
 					return err
 				}
@@ -174,10 +177,13 @@ func vaultEnv(url, remote string, c credential.Pair) []string {
 // A successful lsjson alone proves very little: crypt can silently omit
 // undecodable names. Check the exact raw set, then read through crypt.
 func (s *stage) cryptFiles(ctx context.Context, raw map[string]space.Entry, deep bool) (inventory, error) {
-	cmd := rclonecmd.Command(ctx, "lsjson", "vault:", "--recursive", "--encrypted", "--files-only", "--no-mimetype", "--no-modtime")
+	cmd := rclonecmd.Command(ctx, "lsjson", "vault:", "--recursive", "--encrypted", "--no-mimetype", "--no-modtime")
 	cmd.Env = append(cmd.Env, s.env...)
 	out, err := cmd.Output()
-	var listing []struct{ Path, EncryptedPath string }
+	var listing []struct {
+		Path, EncryptedPath string
+		IsDir               bool
+	}
 	if err != nil || json.Unmarshal(out, &listing) != nil || len(raw) != len(listing) {
 		return nil, errCrypt
 	}
@@ -187,10 +193,16 @@ func (s *stage) cryptFiles(ctx context.Context, raw map[string]space.Entry, deep
 	for _, item := range listing {
 		name, cipher := item.Path, item.EncryptedPath
 		e, ok := raw[cipher]
-		if !ok || seen[cipher] || !fs.ValidPath(name) || strings.ContainsAny(name, "\r\n\\") || name == "." {
+		if !ok || e.Dir != item.IsDir || seen[cipher] || !fs.ValidPath(name) || strings.ContainsAny(name, "\r\n\\") || name == "." {
 			return nil, errCrypt
 		}
 		seen[cipher] = true
+		if item.IsDir {
+			continue
+		}
+		if _, duplicate := files[name]; duplicate {
+			return nil, errCrypt
+		}
 		prev := s.last.Files[name]
 		r := record{CipherPath: cipher, CipherMD5: e.MD5}
 		if !deep && name != marker && e.MD5 != "" && prev.CipherPath == cipher && prev.CipherMD5 == e.MD5 {
@@ -200,9 +212,7 @@ func (s *stage) cryptFiles(ctx context.Context, raw map[string]space.Entry, deep
 		}
 		files[name] = r
 	}
-	if len(files) != len(raw) {
-		return nil, errCrypt
-	}
+
 	if _, ok := files[marker]; !ok {
 		return nil, errCrypt
 	}

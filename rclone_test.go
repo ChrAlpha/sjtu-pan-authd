@@ -52,16 +52,26 @@ func TestRclone(t *testing.T) {
 		t.Error("file missing from directory")
 	}
 	run("", "copyto", src, dst)
-	run("", "moveto", dst, ":webdav:moved")
-	if got := run("", "cat", "--offset", "2", "--count", "3", ":webdav:moved"); got != "mpl" {
+	run("", "mkdir", ":webdav:Recovery/empty")
+	run("", "moveto", dst, ":webdav:Recovery/moved")
+	if got := run("", "lsf", "-R", ":webdav:"); !strings.Contains(got, "Recovery/moved") || !strings.Contains(got, "Recovery/empty/") {
+		t.Errorf("nested listing: %q", got)
+	}
+	if got := run("", "cat", "--offset", "2", "--count", "3", ":webdav:Recovery/moved"); got != "mpl" {
 		t.Errorf("unexpected range %q", got)
 	}
-	run("", "deletefile", ":webdav:moved")
+	run("", "deletefile", ":webdav:Recovery/moved")
 	if got := run("", "cat", src); got != "sample data" {
 		t.Errorf("original changed %q", got)
 	}
 	cloud.mu.Lock()
 	defer cloud.mu.Unlock()
+	if got := cloud.stats["Recovery"]; got.Downloads != 1 || got.Bytes != 3 || got.Uploads != 0 {
+		t.Error("unexpected partial download", got)
+	}
+	if got := cloud.stats[""]; got.Downloads != 1 || got.Bytes != len("sample data") || got.Uploads != 1 {
+		t.Error("unexpected full transfer", got)
+	}
 	if cloud.issued != 1 || cloud.copies != 1 || cloud.moves != 1 || len(cloud.files) != 1 {
 		t.Error("unexpected operation counts", cloud.issued, cloud.copies, cloud.moves, len(cloud.files))
 	}
@@ -101,12 +111,18 @@ func TestDAVUpstreamStatus(t *testing.T) {
 	}
 }
 
+type traffic struct {
+	Requests, Downloads, Bytes, Uploads int
+}
+
 type testCloud struct {
 	redirectWrites        bool
 	missingCRC            string
 	mu                    sync.Mutex
 	t                     *testing.T
 	files                 map[string][]byte
+	dirs                  map[string]bool
+	stats                 map[string]traffic
 	uploads               map[string][]byte
 	downloads             int
 	root                  string
@@ -121,9 +137,71 @@ func (c *testCloud) RoundTrip(r *http.Request) (*http.Response, error) {
 	defer c.mu.Unlock()
 	w := httptest.NewRecorder()
 	c.handle(w, r)
+	c.recordTraffic(r, w)
 	resp := w.Result()
 	resp.Request = r
 	return resp, nil
+}
+
+// Count storage traffic separately from metadata, including partial reads.
+// The keys identify the synthetic subtrees used in managed sync tests.
+func (c *testCloud) recordTraffic(r *http.Request, w *httptest.ResponseRecorder) {
+	var p string
+	switch r.URL.Host {
+	case "pan.sjtu.edu.cn":
+		_, p, _ = strings.Cut(r.URL.Path, "/lib/space/")
+	case "objects.test":
+		p = r.URL.Query().Get("file")
+		if r.Method == http.MethodPut {
+			p = strings.TrimPrefix(r.URL.Path, "/")
+		}
+	default:
+		return
+	}
+	first, _, _ := strings.Cut(strings.TrimPrefix(p, c.root+"/"), "/")
+	var key string
+	switch {
+	case strings.EqualFold(first, "Recovery"):
+		key = "Recovery"
+	case strings.EqualFold(first, "Archive"):
+		key = "Archive"
+	case strings.HasPrefix(strings.ToLower(first), "recovery-previous-"):
+		key = "history"
+	}
+	if c.stats == nil {
+		c.stats = make(map[string]traffic)
+	}
+	stats := c.stats[key]
+	stats.Requests++
+	if w.Code/100 == 2 {
+		if r.URL.Host == "objects.test" && r.Method == http.MethodGet {
+			stats.Downloads++
+			stats.Bytes += w.Body.Len()
+		}
+		if r.Method == http.MethodPost && r.URL.Query().Has("confirm") {
+			stats.Uploads++
+		}
+	}
+	c.stats[key] = stats
+}
+
+// Infer parents from the current fixture while retaining empty MKCOLs.
+func (c *testCloud) directories() map[string]bool {
+	dirs := map[string]bool{"": true}
+	add := func(name string) {
+		for name != "." && !dirs[name] {
+			dirs[name] = true
+			name = path.Dir(name)
+		}
+	}
+	add(c.root)
+	for d := range c.dirs {
+		add(d)
+	}
+	for file := range c.files {
+		add(path.Dir(file))
+	}
+	return dirs
 }
 
 func (c *testCloud) handle(w http.ResponseWriter, r *http.Request) {
@@ -179,8 +257,9 @@ func (c *testCloud) handle(w http.ResponseWriter, r *http.Request) {
 	}
 	switch r.Method + " " + endpoint {
 	case "GET /api/v1/directory":
+		dirs := c.directories()
 		if q.Has("info") {
-			if p == "" || p == c.root {
+			if dirs[p] {
 				fmt.Fprint(w, `{"type":"dir"}`)
 			} else if _, ok := c.files[p]; ok {
 				enc.Encode(meta(p))
@@ -189,16 +268,36 @@ func (c *testCloud) handle(w http.ResponseWriter, r *http.Request) {
 			}
 			return
 		}
+		if !dirs[p] {
+			w.WriteHeader(404)
+			return
+		}
+		isChild := func(name string) bool {
+			return name != "" && path.Dir(name) == path.Clean(p)
+		}
 		var items []any
+		for name := range dirs {
+			if isChild(name) {
+				items = append(items, map[string]string{"name": path.Base(name), "type": "dir"})
+			}
+		}
 		for name := range c.files {
-			items = append(items, meta(name))
+			if isChild(name) {
+				items = append(items, meta(name))
+			}
 		}
 		enc.Encode(map[string]any{"totalNum": len(items), "contents": items})
 	case "PUT /api/v1/directory":
-		if p != c.root {
-			c.t.Errorf("unexpected directory %q", p)
+		if c.directories()[p] {
+			w.WriteHeader(http.StatusConflict)
+			return
 		}
-		w.WriteHeader(http.StatusConflict)
+		if c.dirs == nil {
+			c.dirs = make(map[string]bool)
+		}
+		c.dirs[p] = true
+	case "DELETE /api/v1/directory":
+		delete(c.dirs, p)
 	case "PUT /api/v1/file":
 		var op struct{ From, CopyFrom string }
 		json.NewDecoder(r.Body).Decode(&op)
@@ -221,6 +320,10 @@ func (c *testCloud) handle(w http.ResponseWriter, r *http.Request) {
 		delete(c.uploads, p)
 		enc.Encode(map[string]any{"path": []string{p}})
 	case "GET /api/v1/file":
+		if _, ok := c.files[p]; !ok {
+			w.WriteHeader(404)
+			return
+		}
 		w.Header().Set("Location", "https://objects.test/?file="+url.QueryEscape(p))
 		w.WriteHeader(http.StatusFound)
 	case "DELETE /api/v1/file":

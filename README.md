@@ -9,6 +9,7 @@
 | `authd` | 一台常在线的可信设备 | 保存登录状态，按需续期，向授权设备提供短期令牌和同步锁 |
 | `dav` | 每台需要访问云盘的设备 | 获取短期令牌，在本机提供 WebDAV 服务，直接与云盘和对象存储传输文件 |
 | `bisync` | 每台需要同步文档的设备 | 临时启动本机 WebDAV 桥，调用 rclone 同步一次后退出 |
+| `watch` / `status` | Windows 或 macOS 客户端 | [自动同步普通根和加密子目录](#统一目录自动同步)或查看最近结果 |
 
 可以在[单台电脑上运行](#单机使用)，也可以[通过 Tailscale 共用登录](#多台设备通过-tailscale-共用登录)。只需要离线编辑和[按需双向同步](#按需双向同步)时，登录后直接使用 `bisync` 即可。
 
@@ -68,6 +69,80 @@ sjtu-pan-authd dav https://authd.example.ts.net:8443
 ```
 
 使用 WebDAV 期间，保持 `dav` 运行。每台客户端都需要能直接访问 `pan.sjtu.edu.cn` 和交大云盘的对象存储。上面的 HTTPS 地址不提供文件访问。
+
+## 统一目录自动同步
+
+适合一个普通根目录加若干**已有密文**的子目录。Windows 和 macOS 都要安装 rclone 1.76.1，并使用相同版本的客户端。下载本仓库源码，在仓库根目录用 `go build -o sjtu-pan-authd .` 构建，Windows 输出名用 `sjtu-pan-authd.exe`。把程序、rclone 和配置放在同步树外的固定位置，程序目录加入用户 PATH。首次使用先按[迁移和回滚](#迁移和回滚)操作。
+
+复制 [sync.example.toml](sync.example.toml) 到用户私有目录，替换本地绝对路径和 authd 地址。macOS 例如 `/Users/example/Sync`，Windows 使用 TOML 单引号保留反斜杠。云端路径相对个人空间，分隔符用 `/`。本机 authd 可省略 `authd_url`。
+
+| 示例位置 | 云端和本机的处理 |
+| --- | --- |
+| 根文件、PCDoc、Rime、以后新增的普通目录 | 一对普通 [bisync](https://rclone.org/bisync/) 根，按相同相对路径双向同步 |
+| Recovery | 本机明文，云端为 `Sync/Recovery` 中原有的 [rclone crypt](https://rclone.org/crypt/) 文件，每个加密目录独立建清单 |
+| Recovery-previous-* | 保留历史副本。普通区在两端自动排除，大小写变体也排除 |
+
+每个 `[[encrypted]]` 写一个路径和一个独立的凭据引用，至少一项。路径用实际大小写和 Unicode 拼写，不允许绝对路径、通配符、重复、嵌套或规范化后相同的目录。额外的 `exclude` 只支持根级名称和末尾的 `*`。普通阶段用根锚定的 [过滤规则](https://rclone.org/filtering/) 和 `--ignore-case`，还限制临时 DAV 请求范围。即使漏写历史规则也会排除历史副本，未声明的 Recovery 同样保留。树内的符号链接、junction、重解析点和多硬链接文件会阻断同步。外部应用指向树内的链接可保留。
+
+**保护取决于位置。** 主动把一份文件复制到普通区，该副本就会按普通文件上传。不要直接改名或跨区移动。客户端会核对本地目录身份、已有文件身份、个人空间、映射和过滤文件。已登记的目录及重叠路径即使丢失 TOML，也不能用本程序的位置参数命令绕开。该登记只在同一个系统用户的状态目录内有效。应用配置、清单、重建备份、系统临时文件和缓存都应在树外，并由当前用户独占。清单含文件名，加密阶段的本地备份也是明文。
+
+### 凭据准备
+
+- **Windows** 用当前用户 [DPAPI](https://learn.microsoft.com/en-us/windows/win32/api/dpapi/nf-dpapi-cryptprotectdata) 解封。`sjtu-pan-recovery` 对应现有 `%LOCALAPPDATA%\SJTU-Pan-Tools\Recovery\Recovery.dpapi`。其他引用对应 `%LOCALAPPDATA%\SJTU-Pan-Tools\Credentials\<引用>.dpapi`。支持原 64 字节格式和 `SJTU-Recovery-rclone-manual-v1` JSON 密封格式。前者将前后各 32 字节分别转成大写十六进制文本作为口令和盐。只读取已准备好的密封文件。
+- **macOS** 在“钥匙串访问”的登录钥匙串中新建两个通用密码项目，名称均为 `sjtu-pan-authd`。账户分别填引用名和引用名加 `.salt`。用安全的本地输入方式分别录入相同的主口令和独立盐，保留大小写。先在前台验证访问权限。Windows 密封文件仅限原设备和用户。
+- 引用使用小写英文字母、数字、下划线或短横线，以字母或数字开头。口令和盐都必需。程序用标准文件名加密、目录名加密、base32 编码和内容加密。清除继承的 `RCLONE_*`，只给对应 crypt 子进程注入所需设置。请勿在 TOML、命令行、日志或工单中放入原值或可逆混淆值。本机须可信，同一用户的其他进程可能读取子进程环境。
+
+### 操作和状态
+
+以下在配置所在目录演示。登录任务自行解析绝对路径。前台 `watch` 可用 Ctrl+C 停止。
+
+```sh
+sjtu-pan-authd bisync --config sync.toml --dry-run
+sjtu-pan-authd bisync --config sync.toml
+sjtu-pan-authd status --config sync.toml
+sjtu-pan-authd watch --config sync.toml
+```
+
+- 首次预演会模拟新基线。首次正式运行须显式 `--resync`。预演使用独立临时清单，可更新本机校验缓存，保留已发布的清单和双方文件。预演只按配置顺序报告数量，避免输出私密文件名。第 0 阶段是普通区，其余依次对应加密目录。`Upload`、`Download`、`Conflict`、`Delete` 是内容差异计数。重建时同名差异按云端优先处理。具体文件须在本机安全核对。
+- `watch` 启动即同步，约每秒扫一次本地元数据，默认稳定 10 秒后同步，连续写入最多等待 60 秒。默认每 5 分钟补扫远端，睡眠唤醒后检查逾期任务。扫描不依赖事件队列。写回和同步中的编辑合并为一次补跑。补跑期间的新变化、大小和时间都未变的编辑最迟在下一次内容轮询检查。修改调度时间后重启进程。
+- 每轮持本机锁和同一 authd 的 WebSocket 锁。忙碌时手动命令返回非零。断网、服务忙、断锁或传输故障从 5 秒起指数退避，最长 5 分钟。身份、路径和清单问题需人工复核。错误合并通知，`status` 返回最近尝试、各阶段结果、上次成功和计划重试时间。后台收到相同错误只通知一次。凭据或解密失败时，边界可信的其他阶段仍可执行，整轮报告部分失败。目录丢失、身份变化、映射或规则失配时整轮停止。
+- 锁只约束同一 authd 上的受管任务。网页、普通 DAV、直接运行的 rclone、旧 Recovery 脚本及其他 authd 不受约束。网络分区要到心跳失败才能识别，已提交的写入不会撤销。可用时核对云端目录的 inode 和创建时间，缺少时依赖个人空间、精确路径、标记和上次已验证的密文记录。并发外部写入或相同内容的整树替换无法获得存储端隔离。目录调整前先暂停各端。客户端在扫描时记录受保护文件和目录的身份，凭据不可用也保留记录。两次扫描之间新建又移出的文件、跨卷复制后删除原件等操作无法和主动复制可靠区分。
+- 双方离线修改同一文件时云端保留原名，本机另存 `笔记.local1.md` 等编号副本。加密区两份都经 crypt。默认删除阈值为 0。确需传播删除或改名，先分端备份，再用 `bisync --config sync.toml --dry-run --max-delete 10` 预演，仅在核对全部删除后移除 `--dry-run`。示例 10 为每端允许的百分比。后台不会放宽阈值、强行覆盖或重建清单。
+- 普通区复用大小、CRC64 和完整传输得到的 MD5。加密区先核对原始对象和解密列表，回读标记。只有密文路径和缓存的密文 MD5 与之前一致时才复用明文 SHA-256。缺少 CRC64 时重新读取。初始化、`--verify`、加密区有变化并完成传输时会全量校验该区，实际 bisync 还会下载计算哈希。大目录先评估流量和本地扫描开销。只读深检用 `bisync --config sync.toml --dry-run --verify`。
+
+### 登录自启动
+
+先完成手动验收，退出前台 watch。**install 和 resume 会立即启动并允许同步写入**。安装前用相同配置预演和检查状态。暂停和卸载前等状态离开 `running`。登录任务不保存凭据。
+
+Windows 用 PowerShell 在仓库根目录构建无控制台的后台程序，和命令行程序放在同一个固定的 PATH 目录中。rclone 也须在登录时的持久 PATH 中。任务名为 `SJTU Pan Watch <当前用户 SID>`，以当前用户交互式登录权限运行。先构建并放好两个程序，再从仓库执行安装脚本，把示例配置路径换成实际路径。
+
+```powershell
+go build -o sjtu-pan-authd.exe .
+go build -ldflags=-H=windowsgui -o sjtu-pan-watch.exe .
+.\scripts\watch.ps1 install C:\Example\sync.toml
+```
+
+macOS 使用当前用户的 `~/Library/LaunchAgents/io.github.ChrAlpha.sjtu-pan-authd.watch.plist`。从已配置程序和 rclone 的 PATH 的终端运行。
+
+```sh
+./scripts/watch.sh install /Users/example/Config/sync.toml
+```
+
+| 操作 | Windows PowerShell | macOS |
+| --- | --- | --- |
+| 暂停及禁用登录启动 | `.\scripts\watch.ps1 pause` | `./scripts/watch.sh pause` |
+| 恢复并立即运行 | `.\scripts\watch.ps1 resume` | `./scripts/watch.sh resume` |
+| 移除本次登录任务，保留配置和数据 | `.\scripts\watch.ps1 uninstall` | `./scripts/watch.sh uninstall` |
+
+### 迁移和回滚
+
+1. **冻结旧写入。** 各设备暂停旧云盘任务和网页写入。独立备份两端数据、旧程序、配置、密封文件及旧清单。Windows 旧普通清单在 `%APPDATA%\sjtu-pan-authd\bisync`，旧 Recovery 的 `state`、`last-ok.json` 在旧脚本目录。保留原 `Rime Sync` 和 `WeaselDeployer.exe /sync`，文件同步不会导入输入法词库。
+2. **先收敛差异。** 用旧客户端和旧清单的独立副本重新预演 PCDoc、Rime。特别核对本地待上传的词库。用原有清单正常同步，或分别保存双方版本再人工复核。用原兼容工具只读核验 Recovery 的密文、解密路径、数量、标记和内容。任何一项异常都停止，保留历史密文和原凭据。
+3. **核准新根。** 确认两端根和加密目录真实存在。分别在普通根顶层准备空文件 `RCLONE_TEST`，核对原 PCDoc 和 Rime 子目录标记。每台新设备第一次预演前，也要在本地预先放好和云端相对路径完全相同的所有嵌套标记，例如 `PCDoc/RCLONE_TEST` 和 `Rime/RCLONE_TEST`，等待首次同步下载这些标记会被访问检查拦截。每个加密目录两端的明文视图也必须有自己的根级标记。云端加密标记必须已通过原 crypt 写入。不能用子目录标记代替根标记，也不要向密文目录上传明文标记。
+4. **先预演。** 运行 `sjtu-pan-authd bisync --config sync.toml --dry-run --resync --verify`。确认排除范围、各阶段数量、冲突和备份，特别核对尚未上传的同名文件。**正式建基线**仅在核准后执行 `sjtu-pan-authd bisync --config sync.toml --resync --verify`。该操作会写入两端，云端同名版本优先，替换的本地文件进入各阶段独立备份。全程使用过滤后的新清单。不要把旧入口换成整根裸跑 `--resync`。重建清单不会轮换密钥或主动重加密旧数据。
+5. **逐台接入。** Windows 新状态在 `%APPDATA%\sjtu-pan-authd\managed`，macOS 在 `~/Library/Application Support/sjtu-pan-authd/managed`。其中 `roots/<配置路径摘要>/` 保存映射、过滤文件、受保护对象身份记录 `protected.json`、各阶段原子检查点 `stage-N.json` 和 `backups-N/`。先单机检查状态和备份，再验证两轮自动运行和另一设备的反向下载，核对密文未重传后再停用旧入口。每台机器独立建基线。
+6. **中断和恢复。** 暂停自启动，备份当前两端和状态。检查身份、目录、规则及各阶段结果，恢复原配置、映射和目录后先普通预演。若仅清单损坏，核对差异后按第 4 步显式重建。不要删除锁、清空密文、补建同名空目录或生成替代口令。增删保护目录、迁移位置或明文转加密需停机，分端保全、核对旧明文残留并在隔离的新用户状态下重新审批整套映射。
+7. **回滚。** 执行对应的 `pause` 和 `uninstall`，保留新旧状态、日志和备份。逐项核对切换后两端新增或更新的内容，先收敛或分别备份。用原版客户端和旧清单副本在隔离用户配置下预演，确认兼容后才恢复旧程序和任务。过期清单不能直接运行。新增加的普通目录恢复旧入口后需另行保全，已写入的数据需按备份逐项恢复。
 
 ## 按需双向同步
 

@@ -8,8 +8,10 @@ import (
 	"log"
 	"net/http"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/ChrAlpha/sjtu-pan-authd/internal/auth"
@@ -24,6 +26,9 @@ const (
 	usage    = `Usage:
   sjtu-pan-authd authd [TAILSCALE_LOGIN]
   sjtu-pan-authd dav [AUTHD_URL]
+  sjtu-pan-authd watch --config FILE
+  sjtu-pan-authd status --config FILE
+  sjtu-pan-authd bisync --config FILE [--dry-run] [--resync] [--verify] [--max-delete PERCENT]
   sjtu-pan-authd bisync [--dry-run] [--resync] [--max-delete PERCENT] LOCAL_DIR PAN_DIR [AUTHD_URL]
 
 authd binds to 127.0.0.1:8765. Without an argument it accepts local clients.
@@ -60,8 +65,16 @@ func run(args []string) error {
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	transport.Proxy = nil
 	transport.ResponseHeaderTimeout = 30 * time.Second
-	if len(args) > 0 && args[0] == "bisync" {
-		return bisync(context.Background(), args[1:], transport)
+	if len(args) > 0 && (args[0] == "bisync" || args[0] == "watch" || args[0] == "status") {
+		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		defer stop()
+		if args[0] == "bisync" {
+			return bisync(ctx, args[1:], transport)
+		}
+		if len(args) != 3 || args[1] != "--config" {
+			return errors.New(usage)
+		}
+		return watchOrStatus(ctx, args[0], args[2], transport)
 	}
 	if len(args) < 1 || len(args) > 2 {
 		return errors.New(usage)
@@ -128,6 +141,10 @@ func md5Dir(tok space.Token) string {
 }
 
 func davHandler(transport http.RoundTripper, source space.Source, cacheDir string) http.Handler {
+	return dav.New(cloudDrive(transport, source, cacheDir))
+}
+
+func cloudDrive(transport http.RoundTripper, source space.Source, cacheDir string) *smh.Client {
 	client := &http.Client{
 		Transport: transport,
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
@@ -140,7 +157,7 @@ func davHandler(transport http.RoundTripper, source space.Source, cacheDir strin
 			return nil
 		},
 	}
-	return dav.New(smh.New(client, source, cacheDir))
+	return smh.New(client, source, cacheDir)
 }
 
 func serve(addr string, h http.Handler) error {

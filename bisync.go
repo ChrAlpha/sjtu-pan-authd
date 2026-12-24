@@ -11,19 +11,20 @@ import (
 	"net"
 	"net/http"
 	"os"
-	"os/exec"
 	"path/filepath"
-	"slices"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/ChrAlpha/sjtu-pan-authd/internal/rclonecmd"
 	"github.com/ChrAlpha/sjtu-pan-authd/internal/space"
 )
 
 func bisync(ctx context.Context, args []string, transport http.RoundTripper) error {
 	flags := flag.NewFlagSet("bisync", flag.ContinueOnError)
 	flags.SetOutput(io.Discard)
+	config := flags.String("config", "", "managed sync configuration")
+	verify := flags.Bool("verify", false, "fully read encrypted content")
 	dryRun := flags.Bool("dry-run", false, "preview only")
 	resync := flags.Bool("resync", false, "rebuild listings, preferring cloud files")
 	maxDelete := flags.Int("max-delete", 0, "maximum percentage of deletions")
@@ -32,7 +33,10 @@ func bisync(ctx context.Context, args []string, transport http.RoundTripper) err
 		fmt.Println(usage)
 		return nil
 	}
-	if err != nil || flags.NArg() < 2 || flags.NArg() > 3 || *maxDelete < 0 || *maxDelete > 100 || flags.Arg(0) == "" {
+	if err == nil && *config != "" && flags.NArg() == 0 && *maxDelete >= 0 && *maxDelete <= 100 {
+		return managedOnce(ctx, *config, transport, options{dry: *dryRun, resync: *resync, maxDelete: *maxDelete, verify: *verify})
+	}
+	if err != nil || *config != "" || *verify || flags.NArg() < 2 || flags.NArg() > 3 || *maxDelete < 0 || *maxDelete > 100 || flags.Arg(0) == "" {
 		return errors.New(usage)
 	}
 	localDir, err := filepath.Abs(flags.Arg(0))
@@ -71,7 +75,13 @@ func bisync(ctx context.Context, args []string, transport http.RoundTripper) err
 	if inside {
 		return errors.New("LOCAL_DIR must not contain the sjtu-pan-authd configuration directory")
 	}
+	if err := rejectOverlap(filepath.Join(stateDir, "managed"), "", localDir, remote); err != nil {
+		return err
+	}
 	return space.WithBisyncLock(ctx, base, transport, func(ctx context.Context) error {
+		if err := rejectOverlap(filepath.Join(stateDir, "managed"), "", localDir, remote); err != nil {
+			return err
+		}
 		source := space.Remote(base, transport)
 		tok, err := source(ctx, "")
 		if err != nil {
@@ -91,54 +101,65 @@ func bisync(ctx context.Context, args []string, transport http.RoundTripper) err
 				cacheDir = ""
 			}
 		}
-		ln, err := net.Listen("tcp", "127.0.0.1:0")
-		if err != nil {
-			return err
-		}
-		srv := &http.Server{
-			Handler:           protect("", davHandler(transport, source, cacheDir)),
-			BaseContext:       func(net.Listener) context.Context { return ctx },
-			ReadHeaderTimeout: 10 * time.Second,
-		}
-		go srv.Serve(ln)
-		defer srv.Close()
+		return withDAV(ctx, davHandler(transport, source, cacheDir), func(url string) error {
+			opt := options{dry: *dryRun, resync: *resync, maxDelete: *maxDelete}
+			args, err := opt.bisyncArgs(localDir, ":webdav:"+remote, workDir, workDir)
+			if err != nil {
+				return err
+			}
+			cmd := rclonecmd.Command(ctx, append(args, "--webdav-url", url, "--webdav-vendor", "owncloud")...)
+			cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
+			return cmd.Run()
+		})
+	})
+}
 
-		options := []string{"bisync", localDir, ":webdav:" + remote,
-			"--config", os.DevNull, "--workdir", workDir,
-			"--webdav-url", "http://" + ln.Addr().String() + "/", "--webdav-vendor", "owncloud",
-			"--compare", "size,checksum", "--download-hash", "--no-update-modtime",
-			"--conflict-resolve", "path2", "--conflict-loser", "num",
-			"--conflict-suffix", "local,remote", "--suffix-keep-extension",
-			"--check-access", "--max-delete", strconv.Itoa(*maxDelete), "--resilient", "--recover",
-			// Killing rclone on lock loss can strand its local lock file.
-			"--max-lock", "2m",
-		}
-		if *dryRun {
-			options = append(options, "--dry-run")
-		}
-		if *resync {
-			// Resync does not use the normal numbered conflict copies. Never
-			// reuse a previous backup when rebuilding a pair's listings.
-			backup := filepath.Join(workDir, "before-resync-preview")
-			if !*dryRun {
-				backup, err = os.MkdirTemp(workDir, "before-resync-")
-				if err != nil {
-					return err
-				}
+type options struct {
+	dry, resync, verify bool
+	maxDelete           int
+}
+
+func (o options) bisyncArgs(local, remote, work, backups string) ([]string, error) {
+	args := []string{"bisync", local, remote, "--workdir", work,
+		"--compare", "size,checksum", "--download-hash", "--no-update-modtime",
+		"--conflict-resolve", "path2", "--conflict-loser", "num",
+		"--conflict-suffix", "local,remote", "--suffix-keep-extension",
+		"--check-access", "--max-delete", strconv.Itoa(o.maxDelete), "--resilient", "--recover",
+		"--max-lock", "2m",
+	}
+	if o.dry {
+		args = append(args, "--dry-run")
+	}
+	if o.resync {
+		backup := filepath.Join(work, "before-resync-preview")
+		if !o.dry {
+			var err error
+			backup, err = os.MkdirTemp(backups, "before-resync-")
+			if err != nil {
+				return nil, err
+			}
+			if work == backups {
 				fmt.Fprintln(os.Stderr, "Backup directory for replaced local files:", backup)
 			}
-			options = append(options, "--resync-mode", "path2", "--backup-dir1", backup)
 		}
-		cmd := exec.CommandContext(ctx, "rclone", options...)
-		// Inherited options like RCLONE_FORCE bypass --max-delete even
-		// with an empty config file.
-		cmd.Env = slices.DeleteFunc(os.Environ(), func(e string) bool {
-			key, _, _ := strings.Cut(e, "=")
-			return strings.HasPrefix(strings.ToUpper(key), "RCLONE_")
-		})
-		cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
-		return cmd.Run()
-	})
+		args = append(args, "--resync-mode", "path2", "--backup-dir1", backup)
+	}
+	return args, nil
+}
+
+func withDAV(ctx context.Context, h http.Handler, run func(string) error) error {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		return err
+	}
+	srv := &http.Server{
+		Handler:           protect("", h),
+		BaseContext:       func(net.Listener) context.Context { return ctx },
+		ReadHeaderTimeout: 10 * time.Second,
+	}
+	go srv.Serve(ln)
+	defer srv.Close()
+	return run("http://" + ln.Addr().String() + "/")
 }
 
 // containsDir checks both the spelling and the physical location. Rclone

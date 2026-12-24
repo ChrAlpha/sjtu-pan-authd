@@ -30,7 +30,10 @@ func TestManagedRelocation(t *testing.T) {
 }
 
 func TestManagedMarkerLoss(t *testing.T) {
-	for _, when := range []string{"directory", "after-inspection", "before-confirm"} {
+	for _, when := range []string{
+		"directory", "after-inspection", "before-confirm",
+		"remote-root-before-confirm", "remote-vault-before-confirm",
+	} {
 		t.Run(when, func(t *testing.T) {
 			f := newFixture(t, "Recovery")
 			f.must(options{resync: true})
@@ -44,23 +47,66 @@ func TestManagedMarkerLoss(t *testing.T) {
 				delete(f.cloud.files, key)
 				f.cloud.dirs = map[string]bool{strings.TrimSuffix(key, "/"): true}
 			}
+			removeRemote := func(name string) {
+				f.cloud.mu.Lock()
+				delete(f.cloud.files, name)
+				f.cloud.mu.Unlock()
+			}
 			f.c.transport = lockTransport(func(r *http.Request) (*http.Response, error) {
 				resp, err := f.cloud.RoundTrip(r)
 				if when == "after-inspection" && r.Method == "GET" && strings.HasSuffix(r.URL.Path, "/space/Sync") && !r.URL.Query().Has("info") {
-					f.cloud.mu.Lock()
-					delete(f.cloud.files, key)
-					f.cloud.mu.Unlock()
+					removeRemote(key)
 				}
-				if when == "before-confirm" && r.Method == "PUT" && r.URL.Host == "objects.test" {
-					os.Remove(filepath.Join(f.root, marker))
+				if r.Method == "PUT" && r.URL.Host == "objects.test" && r.URL.Path == "/Sync/pending" {
+					switch when {
+					case "before-confirm":
+						os.Remove(filepath.Join(f.root, marker))
+					case "remote-root-before-confirm":
+						removeRemote("Sync/" + marker)
+					case "remote-vault-before-confirm":
+						removeRemote(key)
+					}
 				}
 				return resp, err
 			})
 			err := f.run(options{})
-			if err != errMarker || f.cloud.files["Sync/pending"] != nil {
-				t.Fatalf("%s: %v, committed=%v", when, err, f.cloud.files["Sync/pending"] != nil)
+			if _, committed := f.cloud.files["Sync/pending"]; err != errMarker || committed {
+				t.Fatalf("%s: %v, committed=%v", when, err, committed)
 			}
 		})
+	}
+}
+
+func TestManagedIgnoredHistory(t *testing.T) {
+	f := newFixture(t, "Recovery")
+	history := filepath.Join(f.root, "rEcOvErY-previous-old")
+	if err := os.Mkdir(history, 0); err != nil {
+		t.Fatal(err)
+	}
+	defer os.Chmod(history, 0700)
+	if _, err := os.ReadDir(history); err == nil {
+		t.Skip("mode 000 still permits reading this directory")
+	} else if !os.IsPermission(err) {
+		t.Fatal(err)
+	}
+	f.must(options{resync: true})
+
+	// Enroll a disjoint pair in the same registry to trigger the relocation scan.
+	other := f.device()
+	other.home, other.file = f.home, filepath.Join(f.home, "other.toml")
+	other.config = strings.Replace(other.config, "remote = 'Sync'", "remote = 'Other'", 1)
+	put(t, other.home, "other.toml", other.config)
+	for name, data := range f.cloud.files {
+		if rel, ok := strings.CutPrefix(name, "Sync/"); ok {
+			f.cloud.files["Other/"+rel] = data
+		}
+	}
+	other.must(options{resync: true})
+
+	put(t, f.root, "pending", "edit")
+	f.must(options{})
+	if string(f.cloud.files["Sync/pending"]) != "edit" {
+		t.Fatal("ordinary edit missing after enrolling second pair")
 	}
 }
 
